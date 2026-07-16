@@ -8,6 +8,9 @@ Welcome to the official documentation space for **Tsukasa**, a hobbyist, custom-
 
 ### Name Origin
 **Tsukasa** is named after the character **Tsukasa Yuzaki** (由崎 司) from the Japanese anime and manga series *Tonikaku Kawaii* (トニカクカワイイ / *TONIKAWA: Over the Moon for You*).
+![alt](https://animehunch.com/wp-content/uploads/2023/02/Tonikaku-Kawaii-1.jpg)
+
+
 ### History
 The project was officially initialized in **mid-April 2025** by [@enafrosty](https://github.com/enafrosty). It serves as both a playground for systems-level development and a fully functional custom OS environment on modern architecture.
 
