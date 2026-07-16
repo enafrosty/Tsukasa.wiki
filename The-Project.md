@@ -1,8 +1,3 @@
-# Welcome to the Tsukasa Wiki! 
-
-Welcome to the official documentation space for **Tsukasa**, a hobbyist, custom-built operating system designed to explore preemptive multitasking, microkernel design concepts, custom filesystems, and graphical rendering.
-
----
 
 ## - About the Project
 
