@@ -4,7 +4,7 @@ This guide provides complete instructions for installing prerequisites, building
 
 ---
 
-## 🛠️ 1. Prerequisites & Toolchain Setup
+## 1. Prerequisites & Toolchain Setup
 
 Tsukasa builds in freestanding C and Assembly using standard GNU tools.
 
@@ -39,12 +39,12 @@ chmod +x setup_wsl.sh
 
 ---
 
-## 🏗️ 2. Building Tsukasa
+## 2. Building Tsukasa
 
 > [!IMPORTANT]
 > Always run `make clean` before switching target architectures to avoid mixing 32-bit and 64-bit object files.
 
-### 64-Bit Target (`ARCH=x86_64` — Recommended)
+### 64-Bit Target (`ARCH=x86_64` : Recommended)
 ```bash
 # 1. Clean previous build artifacts
 make clean
@@ -59,7 +59,7 @@ make ARCH=x86_64 iso
 
 ---
 
-### 32-Bit Target (`ARCH=i386` — Legacy GRUB)
+### 32-Bit Target (`ARCH=i386` : Legacy GRUB)
 ```bash
 # 1. Clean previous build artifacts
 make clean
@@ -74,7 +74,7 @@ make ARCH=i386 iso
 
 ---
 
-## 🚀 3. Running in QEMU
+## 3. Running in QEMU
 
 ### Running `x86_64` with Networking & Serial Logging
 ```bash
@@ -111,7 +111,7 @@ qemu-system-i386 \
 
 ---
 
-## 🪟 4. Running from Windows PowerShell via WSL
+## 4. Running from Windows PowerShell via WSL
 
 If developing on Windows, execute commands directly through WSL from PowerShell:
 
@@ -128,7 +128,7 @@ wsl bash -lc "qemu-system-x86_64 -cdrom tsukasa.iso -hda disk.img -boot d -m 256
 
 ---
 
-## 🐞 5. Debugging & Diagnostics
+## 5. Debugging & Diagnostics
 
 ### Real-Time Serial Diagnostics
 Tsukasa writes all initialization events, memory stats, process transitions, and errors to COM1. Monitor your terminal output for:

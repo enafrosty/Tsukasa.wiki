@@ -4,9 +4,9 @@ Tsukasa provides a multiplexed system call Application Binary Interface (ABI) de
 
 ---
 
-## 🚪 Invocation & Register Calling Convention
+## Invocation & Register Calling Convention
 
-On x86_64, system calls are invoked via the high-speed CPU instruction:
+On x86_64, system calls are invoked via the CPU instruction:
 
 ```nasm
 syscall
@@ -24,11 +24,11 @@ The kernel configures MSR registers (`STAR`, `LSTAR`, `SFMASK`) during CPU bring
 | `R10` | **Argument 3** (Replaces `RCX`, which is clobbered by `syscall`) |
 | `R8`  | **Argument 4** |
 | `R9`  | **Argument 5** |
-| `RAX` (Output) | **Return Value** ($\ge 0$ on success, negative error code on failure) |
+| `RAX` (Output) | **Return Value** (>= 0 on success, negative error code on failure) |
 
 ---
 
-## 🏛️ Top-Level Syscall Domains
+## Top-Level Syscall Domains
 
 | Syscall ID | Macro Name | Description |
 | :--- | :--- | :--- |
@@ -44,11 +44,11 @@ The kernel configures MSR registers (`STAR`, `LSTAR`, `SFMASK`) during CPU bring
 
 ---
 
-## 🎨 1. GUI Subsystem Commands (`SYS_GUI = 6`)
+## 1. GUI Subsystem Commands (`SYS_GUI = 6`)
 
 | Sub-Command ID | Macro Name | Arguments | Description |
 | :--- | :--- | :--- | :--- |
-| `0` | `GUI_CMD_NOP` | — | Null operation |
+| `0` | `GUI_CMD_NOP` | none | Null operation |
 | `1` | `GUI_CMD_WINDOW_CREATE` | `(title, x, y, w, h, flags)` | Creates a new managed window and returns window handle |
 | `2` | `GUI_CMD_DRAW_RECT` | `(handle, x, y, w, h, color)` | Draws filled rectangle within window coordinates |
 | `3` | `GUI_CMD_DRAW_STRING` | `(handle, x, y, str, fg, bg)` | Draws text using system 8x8 font |
@@ -57,7 +57,7 @@ The kernel configures MSR registers (`STAR`, `LSTAR`, `SFMASK`) during CPU bring
 | `6` | `GUI_CMD_DRAW_ROUNDED_RECT_FILLED` | `(handle, x, y, w, h, radius, color)` | Draws filled rounded rectangle with anti-aliasing |
 | `7` | `GUI_CMD_DRAW_IMAGE` | `(handle, x, y, &img_desc)` | Blits raw image buffer |
 | `8` | `GUI_CMD_GET_STRING_WIDTH` | `(str)` | Returns rendered pixel width of string |
-| `9` | `GUI_CMD_GET_FONT_HEIGHT` | — | Returns default font height in pixels |
+| `9` | `GUI_CMD_GET_FONT_HEIGHT` | none | Returns default font height in pixels |
 | `10` | `GUI_CMD_DRAW_STRING_BITMAP` | `(handle, x, y, str, fg, bg)` | Draws bitmap text |
 | `11` | `GUI_CMD_DRAW_STRING_SCALED` | `(handle, x, y, str, scale, fg, bg)` | Draws scaled typography |
 | `14` | `GUI_CMD_WINDOW_SET_RESIZABLE` | `(handle, resizable_flag)` | Enables or disables window resize border |
@@ -67,7 +67,7 @@ The kernel configures MSR registers (`STAR`, `LSTAR`, `SFMASK`) during CPU bring
 
 ---
 
-## 📂 2. Virtual Filesystem Commands (`SYS_FS = 7`)
+## 2. Virtual Filesystem Commands (`SYS_FS = 7`)
 
 | Sub-Command ID | Macro Name | Arguments | Description |
 | :--- | :--- | :--- | :--- |
@@ -95,11 +95,11 @@ The kernel configures MSR registers (`STAR`, `LSTAR`, `SFMASK`) during CPU bring
 
 ---
 
-## ⚙️ 3. System & Process Commands (`SYS_SYSTEM = 8`)
+## 3. System & Process Commands (`SYS_SYSTEM = 8`)
 
 | Sub-Command ID | Macro Name | Arguments | Description |
 | :--- | :--- | :--- | :--- |
-| `1` | `SYSTEM_CMD_YIELD` | — | Yields CPU timeslice |
+| `1` | `SYSTEM_CMD_YIELD` | none | Yields CPU timeslice |
 | `2` | `SYSTEM_CMD_SPAWN` | `(path, args)` | Spawns a process |
 | `3` | `SYSTEM_CMD_EXEC` | `(path, args)` | Replaces current process with executable |
 | `4` | `SYSTEM_CMD_WAITPID` | `(pid, &status_out, options)` | Waits for child process state change |
@@ -107,11 +107,11 @@ The kernel configures MSR registers (`STAR`, `LSTAR`, `SFMASK`) during CPU bring
 | `6` | `SYSTEM_CMD_SIGACTION` | `(sig, &act, &oldact)` | Registers signal disposition |
 | `7` | `SYSTEM_CMD_SIGPROCMASK`| `(how, set, &old_set)` | Modifies blocked signal mask |
 | `8` | `SYSTEM_CMD_SIGPENDING` | `(&pending_out)` | Inspects pending signals |
-| `9` | `SYSTEM_CMD_TTY_CREATE` | `()` | Creates a new virtual terminal |
+| `9` | `SYSTEM_CMD_TTY_CREATE` | none | Creates a new virtual terminal |
 | `10`| `SYSTEM_CMD_TTY_SET_FG` | `(tty_id, pid)` | Sets foreground process group for TTY |
 | `17`| `SYSTEM_CMD_MEM_STATS` | `(&mem_stats_out)` | Retrieves system PMM and heap statistics |
-| `19`| `SYSTEM_CMD_NET_INIT` | — | Triggers network stack initialization |
-| `24`| `SYSTEM_CMD_NET_DHCP` | — | Initiates DHCP IP lease discovery |
+| `19`| `SYSTEM_CMD_NET_INIT` | none | Triggers network stack initialization |
+| `24`| `SYSTEM_CMD_NET_DHCP` | none | Initiates DHCP IP lease discovery |
 | `25`| `SYSTEM_CMD_NET_DNS_LOOKUP` | `(hostname, &ip_out)` | Resolves DNS hostname |
 | `26`| `SYSTEM_CMD_NET_PING` | `(ip, timeout, &rtt_out)` | Sends ICMP Echo Request |
 | `27`| `SYSTEM_CMD_NET_TCP_CONNECT`| `(ip, port, &sock_out)` | Establishes TCP connection |

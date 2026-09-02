@@ -7,7 +7,7 @@ Tsukasa implements a three-tier memory architecture:
 
 ---
 
-## 📦 1. Physical Memory Manager (PMM)
+## 1. Physical Memory Manager (PMM)
 
 The PMM (`mm/pmm.c`, `mm/pmm.h`) is responsible for tracking all 4 KiB physical memory frames.
 
@@ -34,7 +34,7 @@ Physical Address Space (4 KiB Frame Alignment)
 
 ---
 
-## 🌐 2. Virtual Memory Manager (VMM `x86_64`)
+## 2. Virtual Memory Manager (VMM x86_64)
 
 The 64-bit VMM (`mm/vmm_x64.c`, `mm/vmm_x64.h`) manages x86_64 4-level page tables:
 
@@ -51,7 +51,7 @@ Virtual Address (48-bit Canonical):
 ```
 
 ### Higher-Half Direct Map (HHDM)
-Limine maps all physical memory into the kernel address space starting at `g_hhdm_offset`. The VMM provides translation macros:
+Limine maps physical memory into the kernel address space starting at `g_hhdm_offset`. The VMM provides translation macros:
 ```c
 uintptr_t vmm_phys_to_virt(uint64_t phys_addr) {
     return (uintptr_t)(phys_addr + g_hhdm_offset);
@@ -76,18 +76,18 @@ Page table entries support fine-grained architectural bits:
 - `vmm_unmap_pages(pml4, virt, count)`: Clears PTEs and invalidates TLB entries.
 - `vmm_protect_pages(pml4, virt, count, flags)`: Modifies protection flags on existing page mappings.
 - `vmm_map_io_region(phys_base, size, &virt_base)`: Safely maps device MMIO (e.g. Framebuffer, LAPIC, NIC registers) with uncacheable attributes.
-- `tlb_flush_range(pml4, virt, count)`: Selectively flushes CPU TLB using `invlpg` for ranges $\le 32$ pages, or reloads `CR3` for larger batches.
+- `tlb_flush_range(pml4, virt, count)`: Selectively flushes CPU TLB using `invlpg` for ranges <= 32 pages, or reloads `CR3` for larger batches.
 
 ---
 
-## ⚡ 3. Two-Level Segregated Fit (TLSF) Kernel Heap
+## 3. Two-Level Segregated Fit (TLSF) Kernel Heap
 
 Tsukasa replaces traditional linked-list heap allocators with the **TLSF** (Two-Level Segregated Fit) algorithm (`mm/heap.c`, `mm/tlsf.c`).
 
 ### Why TLSF?
 - **$O(1)$ Constant Time:** Both `kmalloc` and `kfree` execute in bounded, deterministic time regardless of heap fragmentation.
 - **Low Fragmentation:** Segregates free blocks by major power-of-two size classes (First Level) and subdivided linear intervals (Second Level).
-- **Self-Healing Safety Headers:** Every allocation is prepended with a validation header:
+- **Safety Headers:** Every allocation is prepended with a validation header:
 ```c
 typedef struct heap_alloc_header {
     uint64_t magic; // 0x4850414C4C4F434F ("HPALLOCO")
@@ -104,17 +104,17 @@ typedef struct heap_alloc_header {
 ```c
 heap_stats_t stats;
 heap_get_stats(&stats);
-// stats.pool_bytes          -> Total memory managed by TLSF
-// stats.allocated_bytes     -> Currently live heap allocations
-// stats.peak_allocated_bytes-> High-water mark of memory usage
+// stats.pool_bytes          : Total memory managed by TLSF
+// stats.allocated_bytes     : Currently live heap allocations
+// stats.peak_allocated_bytes: High-water mark of memory usage
 ```
 
 ---
 
-## 👥 4. Process Virtual Address Spaces (`vm_space_t`)
+## 4. Process Virtual Address Spaces (`vm_space_t`)
 
 Each process in Tsukasa owns an isolated Virtual Memory Space:
 - `vmm_create_address_space(uint64_t *pml4_out)`: Allocates a new physical page for the PML4 table.
 - **Kernel Sharing:** Automatically copies the upper 256 PML4 entries (`256..511`) from the master kernel PML4. This ensures that the kernel code, HHDM, heap, and hardware devices remain consistently mapped in every process context.
 - **User Isolation:** The lower 256 PML4 entries (`0..255`) represent isolated userspace memory, ensuring processes cannot access or corrupt each other's memory.
-- `vmm_destroy_address_space(pml4)`: Walks and frees all user-level page tables (PT, PD, PDPT) and returns physical frames to the PMM upon process exit.
+- `vmm_destroy_address_space(pml4)`: Walks and frees user-level page tables (PT, PD, PDPT) and returns physical frames to the PMM upon process exit.

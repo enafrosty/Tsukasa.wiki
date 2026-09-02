@@ -4,7 +4,7 @@ Tsukasa is designed as a modular, monolithic kernel with structured abstraction 
 
 ---
 
-## 🏗️ System Architecture Diagram
+## System Architecture Diagram
 
 ```
 +-------------------------------------------------------------------------+
@@ -51,18 +51,18 @@ Tsukasa is designed as a modular, monolithic kernel with structured abstraction 
 
 ---
 
-## 🔄 Dual-Architecture Philosophy
+## Dual-Architecture Philosophy
 
 Tsukasa implements a dual-architecture build and execution model:
 
-### 1. `x86_64` (Modern Foundation Path — Primary)
+### 1. `x86_64` (Modern Foundation Path : Primary)
 - **Bootloader:** [Limine Bootloader](https://github.com/limine-bootloader/limine) (Protocol v2).
 - **Executable Format:** ELF64 (`tsukasa_x64.elf`).
 - **CPU Mode:** 64-bit Long Mode with 4-level paging (PML4).
-- **Memory Model:** Higher-Half Direct Map (HHDM) where all physical memory is directly mapped into higher-half virtual addresses.
+- **Memory Model:** Higher-Half Direct Map (HHDM) where physical memory is mapped into higher-half virtual addresses.
 - **Features Active:** Preemptive scheduling, multi-threaded tasks, VFS with ATA FAT32, lwIP networking, 32-bit linear framebuffer compositor, userspace application registry.
 
-### 2. `i386` (Legacy Protected Mode Path — Secondary)
+### 2. `i386` (Legacy Protected Mode Path : Secondary)
 - **Bootloader:** GNU GRUB via Multiboot v1.
 - **Executable Format:** Flat 32-bit ELF (`tsukasa.bin`).
 - **CPU Mode:** 32-bit Protected Mode.
@@ -71,7 +71,7 @@ Tsukasa implements a dual-architecture build and execution model:
 
 ---
 
-## ⚙️ Kernel Initialization Sequence (`x86_64`)
+## Kernel Initialization Sequence (`x86_64`)
 
 When the Limine bootloader loads `tsukasa_x64.elf`, execution proceeds through a deterministic multi-stage boot sequence defined in `arch/x86_64/kernel_main.c`:
 
@@ -123,23 +123,23 @@ When the Limine bootloader loads `tsukasa_x64.elf`, execution proceeds through a
 
 ---
 
-## 🗺️ Virtual Address Space Layout (`x86_64`)
+## Virtual Address Space Layout (`x86_64`)
 
 Tsukasa uses standard x86_64 canonical higher-half address partitioning:
 
 | Virtual Address Range | Description | Permissions |
 | :--- | :--- | :--- |
-| `0x0000_0000_0000_0000` – `0x0000_7FFF_FFFF_FFFF` | **Userspace Range** (Code, Data, Heap, Stack, SHM) | User / Supervisor (R/W/X) |
+| `0x0000_0000_0000_0000` to `0x0000_7FFF_FFFF_FFFF` | **Userspace Range** (Code, Data, Heap, Stack, SHM) | User / Supervisor (R/W/X) |
 | `0x0000_0000_0040_0000` | Default Userspace Program Entry / Load Base | User (R-X) |
 | `0x0000_7FFF_F000_0000` | Userspace Stack Top (8 MiB default) | User (RW-) |
-| `0xFFFF_8000_0000_0000` – `0xFFFF_8FFF_FFFF_FFFF` | **Higher-Half Direct Map (HHDM)** (Physical RAM offset) | Supervisor (RW-) |
-| `0xFFFF_FFFF_8000_0000` – `0xFFFF_FFFF_8FFF_FFFF` | **Kernel Code & Static Data** (`.text`, `.rodata`, `.data`, `.bss`) | Supervisor (R-X / RW-) |
+| `0xFFFF_8000_0000_0000` to `0xFFFF_8FFF_FFFF_FFFF` | **Higher-Half Direct Map (HHDM)** (Physical RAM offset) | Supervisor (RW-) |
+| `0xFFFF_FFFF_8000_0000` to `0xFFFF_FFFF_8FFF_FFFF` | **Kernel Code & Static Data** (`.text`, `.rodata`, `.data`, `.bss`) | Supervisor (R-X / RW-) |
 | `0xFFFF_FFFF_9000_0000`+ | **Kernel Heap & Dynamic Memory Pools** (TLSF) | Supervisor (RW-) |
 | `0xFFFF_FFFF_F000_0000`+ | **MMIO Regions** (Framebuffer, LAPIC, E1000 BARs) | Supervisor (Device RW-) |
 
 ---
 
-## 🧩 Core Subsystem Summary
+## Core Subsystem Summary
 
 1. **Kernel Core & CPU:** Descriptor setup (GDT/IDT/TSS), interrupt routing (PIC & LAPIC), timer handling (PIT 8254 & RTC), and SMP structures.
 2. **Memory Subsystem:** PMM bitmap allocator tracking physical pages, 4-level x64 paging with fine-grained access control, and TLSF dynamic heap allocator.

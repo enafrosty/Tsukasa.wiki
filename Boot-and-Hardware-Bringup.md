@@ -4,15 +4,15 @@ This document describes how Tsukasa boots from bare metal (or virtual machine), 
 
 ---
 
-## 🚀 Bootloader Handoff
+## Bootloader Handoff
 
 Tsukasa supports two distinct boot protocols:
 
 ### 1. Limine Boot Protocol (`x86_64`)
 The primary 64-bit kernel is booted via **Limine** (configured in `limine.conf`). Limine provides:
 - **Long Mode Handoff:** The CPU is already in 64-bit Long Mode with paging enabled.
-- **Higher-Half Direct Map (HHDM):** Limine maps all physical RAM starting at `hhdm_offset` (typically `0xFFFF800000000000`).
-- **Memory Map Response:** A complete list of all physical memory regions (usable, reserved, ACPI, bootloader reclaimable).
+- **Higher-Half Direct Map (HHDM):** Limine maps physical RAM starting at `hhdm_offset` (typically `0xFFFF800000000000`).
+- **Memory Map Response:** A list of physical memory regions (usable, reserved, ACPI, bootloader reclaimable).
 - **Framebuffer Response:** Pre-configured linear framebuffer with base address, width, height, pitch, and pixel format (e.g. 32-bit RGBX).
 - **Module Response:** Loaded ramdisk (`initrd.img`) address and size.
 - **SMP Response:** Information about available CPU cores for multiprocessing.
@@ -24,7 +24,7 @@ The legacy 32-bit kernel is booted via **GRUB** (configured in `grub.cfg` and `b
 
 ---
 
-## ⚙️ Early Assembly Entry (`entry.asm`)
+## Early Assembly Entry (`entry.asm`)
 
 In the x64 path, control lands at `_start` in `arch/x86_64/boot/entry.asm`:
 
@@ -36,7 +36,7 @@ In the x64 path, control lands at `_start` in `arch/x86_64/boot/entry.asm`:
 
 ---
 
-## 🏛️ CPU Descriptor Tables (GDT, IDT, TSS)
+## CPU Descriptor Tables (GDT, IDT, TSS)
 
 Tsukasa configures custom Global Descriptor Tables (GDT), Task State Segments (TSS), and Interrupt Descriptor Tables (IDT) in `arch/x86_64/cpu/gdt.c` and `idt.c`.
 
@@ -53,24 +53,24 @@ The 64-bit GDT defines 5 core segment descriptors plus a 16-byte TSS descriptor:
 | `5-6`| `0x28` | Task State Segment (TSS) | 0 (Kernel) | 64-bit TSS (16 bytes) |
 
 ### Task State Segment (TSS)
-The TSS is essential in x86_64 for privilege level transitions (Ring 3 $\rightarrow$ Ring 0). Tsukasa configures:
+The TSS is essential in x86_64 for privilege level transitions (Ring 3 -> Ring 0). Tsukasa configures:
 - `rsp0`: Points to the top of the current task's kernel stack. When a user process triggers a syscall or interrupt, the CPU hardware automatically loads `RSP` from `rsp0`.
 - `ist1` (Interrupt Stack Table): Configured for dedicated Double Fault (`#DF`) exception stack recovery.
 
 ### Interrupt Descriptor Table (IDT)
 The IDT contains 256 entries (`gate_descriptor_t`), pointing to assembly interrupt service routine (ISR) stubs in `arch/x86_64/cpu/isr.asm`:
-- **Vectors 0–31:** CPU Exceptions (e.g. `#DE` Divide Error, `#PF` Page Fault, `#GP` General Protection Fault, `#DF` Double Fault).
-- **Vectors 32–47:** Hardware IRQs (re-mapped from 8259 PIC / APIC).
+- **Vectors 0 to 31:** CPU Exceptions (e.g. `#DE` Divide Error, `#PF` Page Fault, `#GP` General Protection Fault, `#DF` Double Fault).
+- **Vectors 32 to 47:** Hardware IRQs (re-mapped from 8259 PIC / APIC).
 - **Vector 0x80 (128):** Legacy 32-bit software interrupt gateway (`int 0x80`).
 
 ---
 
-## ⚡ Interrupt Handling & Hardware IRQs
+## Interrupt Handling & Hardware IRQs
 
 ### Dual 8259 PIC (Programmable Interrupt Controller)
-To prevent hardware IRQs from colliding with CPU exceptions (0x00–0x1F), `drv/pic.c` remaps the Master and Slave 8259 PICs:
-- **Master PIC (Ports 0x20 / 0x21):** Remapped from vector `0x08` to `0x20` (IRQs 0–7 $\rightarrow$ INT 32–39).
-- **Slave PIC (Ports 0xA0 / 0xA1):** Remapped from vector `0x70` to `0x28` (IRQs 8–15 $\rightarrow$ INT 40–47).
+To prevent hardware IRQs from colliding with CPU exceptions (0x00 to 0x1F), `drv/pic.c` remaps the Master and Slave 8259 PICs:
+- **Master PIC (Ports 0x20 / 0x21):** Remapped from vector `0x08` to `0x20` (IRQs 0 to 7 -> INT 32 to 39).
+- **Slave PIC (Ports 0xA0 / 0xA1):** Remapped from vector `0x70` to `0x28` (IRQs 8 to 15 -> INT 40 to 47).
 
 ```
 IRQ 0  (INT 32) -> PIT 8254 Timer Tick (Preemptive Scheduler)
@@ -89,7 +89,7 @@ IRQ 15 (INT 47) -> Secondary ATA IDE Controller
 
 ---
 
-## ⏱️ Timers & Real-Time Clock
+## Timers & Real-Time Clock
 
 ### Programmable Interval Timer (PIT 8254)
 `drv/pit.c` initializes the Intel 8254 PIT in Mode 3 (Square Wave Generator) on Channel 0 (Port `0x40`).
@@ -105,11 +105,11 @@ IRQ 15 (INT 47) -> Secondary ATA IDE Controller
 
 ---
 
-## 🔍 PCI Bus Enumeration
+## PCI Bus Enumeration
 
 `dev/pci.c` implements standard PCI Type 1 Configuration Space access via I/O ports `0xCF8` (Configuration Address) and `0xCFC` (Configuration Data).
 - Scans all 256 buses, 32 devices per bus, and 8 functions per device.
-- Reads Vendor ID, Device ID, Class/Subclass, Header Type, Interrupt Line, and Base Address Registers (BAR0–BAR5).
+- Reads Vendor ID, Device ID, Class/Subclass, Header Type, Interrupt Line, and Base Address Registers (BAR0 to BAR5).
 - Automatically detects:
   - **Intel 82540EM / 82545EM Gigabit Ethernet:** Vendor `0x8086`, Device `0x100E` / `0x100F`
   - **VirtIO Network Device:** Vendor `0x1AF4`, Device `0x1000`
@@ -117,7 +117,7 @@ IRQ 15 (INT 47) -> Secondary ATA IDE Controller
 
 ---
 
-## 📡 Early Diagnostic Serial Port
+## Early Diagnostic Serial Port
 
 `drv/serial.c` initializes the standard PC COM1 serial port at I/O base `0x3F8`:
 - Baud Rate: **$115200\text{ baud}$** (Divisor `1`).

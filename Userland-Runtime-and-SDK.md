@@ -4,7 +4,7 @@ Tsukasa provides a freestanding userspace environment that includes a custom sta
 
 ---
 
-## 📚 1. Freestanding C Standard Library
+## 1. Freestanding C Standard Library
 
 Because Tsukasa compiles with `-nostdlib` and `-ffreestanding`, all standard POSIX and C runtime headers are custom-implemented in `user/lib/` and `user/include/`:
 
@@ -30,7 +30,7 @@ Because Tsukasa compiles with `-nostdlib` and `-ffreestanding`, all standard POS
 
 ---
 
-## 🖼️ 2. GUI Toolkit (`libui` & `libwidget`)
+## 2. GUI Toolkit (`libui` & `libwidget`)
 
 The Tsukasa GUI SDK (`user/include/libui.h`, `libwidget.h`) simplifies building interactive desktop applications.
 
@@ -70,7 +70,7 @@ int main(void) {
 
 ---
 
-## 📱 3. Built-in GUI Applications
+## 3. Built-in GUI Applications
 
 Tsukasa includes a full desktop application suite located in `user/apps/`:
 
@@ -87,7 +87,7 @@ Tsukasa includes a full desktop application suite located in `user/apps/`:
 
 ---
 
-## 💻 4. Command-Line Suite & Tsukasa Shell
+## 4. Command-Line Suite & Tsukasa Shell
 
 The Tsukasa shell (`shinit`, `user/lib/shell.c`) provides an interactive command environment supporting pipes (`|`) and file redirections (`>`, `<`):
 

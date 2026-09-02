@@ -1,10 +1,10 @@
 ﻿# Networking Stack
 
-Tsukasa incorporates a fully functional network stack combining native PCI hardware drivers, a unified Network Interface Card (NIC) abstraction layer, and a port of the industry-standard **lwIP (Lightweight IP)** protocol suite.
+Tsukasa incorporates a network stack combining native PCI hardware drivers, a unified Network Interface Card (NIC) abstraction layer, and a port of the **lwIP (Lightweight IP)** protocol suite.
 
 ---
 
-## 🌐 1. Network Stack Architecture
+## 1. Network Stack Architecture
 
 ```
 +-------------------------------------------------------------------------+
@@ -36,7 +36,7 @@ Tsukasa incorporates a fully functional network stack combining native PCI hardw
 
 ---
 
-## 🔌 2. Unified NIC Abstraction (`net/nic/nic.h`)
+## 2. Unified NIC Abstraction (`net/nic/nic.h`)
 
 The kernel abstracts network hardware behind the `nic_device_t` structure:
 
@@ -68,7 +68,7 @@ The NIC manager tracks real-time traffic metrics:
 
 ---
 
-## 🏎️ 3. Hardware Device Drivers
+## 3. Hardware Device Drivers
 
 ### 1. Intel 82540EM / 82545EM Gigabit Ethernet (`e1000.c`)
 - **PCI Probe:** Matches Vendor ID `0x8086`, Device IDs `0x100E` (82540EM) and `0x100F` (82545EM).
@@ -81,13 +81,13 @@ The NIC manager tracks real-time traffic metrics:
 ### 2. VirtIO Network Driver (`virtio_net.c`)
 - **PCI Probe:** Matches Vendor ID `0x1AF4`, Device ID `0x1000`.
 - **VirtQueue Architecture:** Implements paravirtualized split VirtQueues (Receive Queue 0, Transmit Queue 1).
-- **Zero-Copy Performance:** Provides ultra-low latency packet passing under QEMU and KVM hypervisors.
+- **Zero-Copy Performance:** Provides low-latency packet passing under QEMU and KVM hypervisors.
 
 ---
 
-## 📡 4. lwIP Protocol Integration (`net/lwip_arch/`)
+## 4. lwIP Protocol Integration (`net/lwip_arch/`)
 
-Tsukasa incorporates the **lwIP 2.x** stack to provide full-featured, standards-compliant networking:
+Tsukasa incorporates the **lwIP 2.x** stack to provide standards-compliant networking:
 
 ### Core Network Services
 1. **DHCP Client:** Automatically broadcasts DHCP Discover, receives Offer/Ack, and configures:
@@ -97,15 +97,15 @@ Tsukasa incorporates the **lwIP 2.x** stack to provide full-featured, standards-
    - DNS Name Server IP
 2. **DNS Resolver:** Translates hostnames (e.g. `heyfrosty.space`) into IPv4 addresses via UDP port 53.
 3. **ICMP Echo (Ping):** Calculates round-trip time (RTT) in milliseconds for network diagnostics.
-4. **TCP / UDP Socket Layer:** Provides reliable connection-oriented streams and datagram communication.
+4. **TCP / UDP Socket Layer:** Provides connection-oriented streams and datagram communication.
 
 ---
 
-## 💻 5. Network Management & Utilities
+## 5. Network Management & Utilities
 
 Tsukasa includes both GUI and CLI networking tools:
 
-- **Network Manager GUI (`/apps/network`):** Displays link status, active IP address, MAC address, gateway, DNS server, and contains an interactive ping diagnostic panel.
+- **Network Manager GUI (`/apps/network`):** Displays link status, active IP address, MAC address, gateway, DNS server, and contains a ping diagnostic panel.
 - **`net info`:** Prints interface hardware configuration and IP parameters to the console.
 - **`net dhcp`:** Force-renews the DHCP lease.
 - **`ping <host>`:** Tests remote host connectivity with round-trip latency reporting.

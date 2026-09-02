@@ -4,7 +4,7 @@ Tsukasa provides a preemptive multitasking kernel with a POSIX-compatible proces
 
 ---
 
-## 📋 1. Process Control Block (`process_t`)
+## 1. Process Control Block (`process_t`)
 
 Defined in `proc/process.h`, each process is represented by a Process Control Block:
 
@@ -51,7 +51,7 @@ struct process {
 
 ---
 
-## 🔄 2. Process Lifecycle States
+## 2. Process Lifecycle States
 
 Processes transition through standard POSIX-compatible lifecycle states:
 
@@ -88,11 +88,11 @@ Processes transition through standard POSIX-compatible lifecycle states:
 - **`PROCESS_BLOCKED`:** Waiting for file I/O, IPC message, pipe data, or child process.
 - **`PROCESS_SLEEPING`:** Paused until a timer threshold expires.
 - **`PROCESS_ZOMBIE`:** Execution ended; retaining exit status until harvested by parent via `waitpid`.
-- **`PROCESS_DEAD`:** All resources, page tables, and stacks reclaimed by kernel.
+- **`PROCESS_DEAD`:** Resources, page tables, and stacks reclaimed by kernel.
 
 ---
 
-## ⏱️ 3. Preemptive Multi-Level Priority Scheduler
+## 3. Preemptive Multi-Level Priority Scheduler
 
 The scheduler (`proc/scheduler.c`, `proc/process.c`) implements priority-based preemptive round-robin scheduling:
 
@@ -106,7 +106,7 @@ The scheduler (`proc/scheduler.c`, `proc/process.c`) implements priority-based p
 
 ---
 
-## 🔀 4. Context Switching Assembly (`switch.s`)
+## 4. Context Switching Assembly (`switch.s`)
 
 Context switching is performed at the assembly level in `proc/switch.s`:
 
@@ -156,7 +156,7 @@ process_switch_context:
 
 ---
 
-## 🔔 5. Signal Subsystem
+## 5. Signal Subsystem
 
 Tsukasa implements POSIX signals (`proc/signal.c`):
 - **64-bit Signal Mask (`signal_mask`):** Blocks specific signals from delivery.
@@ -173,9 +173,9 @@ Tsukasa implements POSIX signals (`proc/signal.c`):
 
 ---
 
-## 🤝 6. Shared Memory (SHM) IPC
+## 6. Shared Memory (SHM) IPC
 
-The SHM subsystem (`ipc/shm.c`) allows high-throughput zero-copy inter-process communication:
+The SHM subsystem (`ipc/shm.c`) allows zero-copy inter-process communication:
 - `shm_create(size)`: Allocates contiguous physical pages and registers a global SHM ID.
 - `shm_attach(shm_id, addr)`: Maps the shared physical frames into the calling process's page table at the requested virtual address.
 - `shm_detach(shm_id)`: Unmaps the pages from the process page table.
@@ -183,7 +183,7 @@ The SHM subsystem (`ipc/shm.c`) allows high-throughput zero-copy inter-process c
 
 ---
 
-## 🌿 7. Process Creation & Status Harvesting
+## 7. Process Creation & Status Harvesting
 
 - **`process_spawn_kernel(name, entry)`:** Creates an independent kernel thread running within the unified kernel address space.
 - **`SYSTEM_CMD_SPAWN_EX`:** Spawns an isolated userspace executable from an ELF binary or registered executable path with dedicated file descriptors (`stdin`, `stdout`, `stderr`) and working directory.
