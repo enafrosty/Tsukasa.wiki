@@ -1,126 +1,106 @@
-﻿# Boot & Hardware Bringup
+# Boot and Hardware Bringup
 
-This document describes how Tsukasa boots from bare metal (or virtual machine), initializes CPU control registers, installs descriptor tables, configures interrupt routing, sets up hardware timers, and probes system buses.
+This document describes how Tsukasa boots from hardware or emulator handoff, initializes CPU control registers, installs descriptor tables, configures interrupt routing via ACPI and APIC, sets up hardware timers, and probes system buses.
 
 ---
 
 ## Bootloader Handoff
 
-Tsukasa supports two distinct boot protocols:
+Tsukasa supports two boot protocols:
 
-### 1. Limine Boot Protocol (`x86_64`)
-The primary 64-bit kernel is booted via **Limine** (configured in `limine.conf`). Limine provides:
-- **Long Mode Handoff:** The CPU is already in 64-bit Long Mode with paging enabled.
-- **Higher-Half Direct Map (HHDM):** Limine maps physical RAM starting at `hhdm_offset` (typically `0xFFFF800000000000`).
-- **Memory Map Response:** A list of physical memory regions (usable, reserved, ACPI, bootloader reclaimable).
-- **Framebuffer Response:** Pre-configured linear framebuffer with base address, width, height, pitch, and pixel format (e.g. 32-bit RGBX).
-- **Module Response:** Loaded ramdisk (`initrd.img`) address and size.
-- **SMP Response:** Information about available CPU cores for multiprocessing.
+### 1. Limine Boot Protocol (x86_64)
+The primary 64-bit kernel is booted via Limine (configured in `limine.conf`). Limine provides:
+* Long Mode Handoff: The CPU enters kernel code in 64-bit Long Mode with paging enabled.
+* Higher-Half Direct Map (HHDM): Physical memory is mapped linearly starting at the base address provided in `hhdm_offset` (typically `0xFFFF800000000000`).
+* Memory Map Response: Provides physical memory ranges categorized as usable RAM, reserved space, ACPI tables, and bootloader-reclaimable memory.
+* Framebuffer Response: Provides physical linear framebuffer parameters: base address, width, height, pitch, and pixel color masks.
+* Module Response: Provides memory location and length for `initrd.img`.
+* SMP Response: Enumerates available CPU cores for multiprocessor tracking.
 
-### 2. Multiboot v1 Protocol (`i386`)
-The legacy 32-bit kernel is booted via **GRUB** (configured in `grub.cfg` and `boot.s`).
-- Multiboot magic `0x1BADB002` header.
-- GRUB passes pointer to `multiboot_info` containing memory map, VBE framebuffer info, and module pointers.
+### 2. Multiboot v1 Protocol (i386)
+The legacy 32-bit kernel is booted via GRUB (configured in `grub.cfg` and `boot.s`) using standard Multiboot v1 headers.
 
 ---
 
 ## Early Assembly Entry (`entry.asm`)
 
-In the x64 path, control lands at `_start` in `arch/x86_64/boot/entry.asm`:
-
-1. Verifies that the CPU is in Long Mode.
-2. Sets up a preliminary 64-bit kernel stack (`_kernel_stack_top`).
-3. Normalizes CPU flags: clears Direction Flag (`DF`), Trap Flag (`TF`), and Nested Task (`NT`).
-4. Extracts pointers from the Limine response structures into a standardized `struct tsukasa_boot_info`.
+In the x86_64 path, execution begins at `_start` in `arch/x86_64/boot/entry.asm`:
+1. Validates Long Mode execution state.
+2. Initializes the preliminary 64-bit kernel stack (`_kernel_stack_top`).
+3. Clears CPU flags (Direction Flag, Trap Flag, Nested Task).
+4. Unpacks the Limine response structures into `struct tsukasa_boot_info`.
 5. Calls `kernel_main_x64(&boot_info)`.
 
 ---
 
 ## CPU Descriptor Tables (GDT, IDT, TSS)
 
-Tsukasa configures custom Global Descriptor Tables (GDT), Task State Segments (TSS), and Interrupt Descriptor Tables (IDT) in `arch/x86_64/cpu/gdt.c` and `idt.c`.
+Tsukasa configures Global Descriptor Tables, Task State Segments, and Interrupt Descriptor Tables in `arch/x86_64/cpu/gdt.c` and `idt.c`:
 
 ### Global Descriptor Table (GDT) Layout
-The 64-bit GDT defines 5 core segment descriptors plus a 16-byte TSS descriptor:
-
-| Index | Selector | Description | DPL (Privilege) | Type |
+| Index | Selector | Description | Privilege | Type |
 | :--- | :--- | :--- | :--- | :--- |
 | `0` | `0x00` | Null Descriptor | 0 | Unused |
 | `1` | `0x08` | Kernel 64-bit Code Segment | 0 (Kernel) | Execute/Read (64-bit) |
 | `2` | `0x10` | Kernel Data Segment | 0 (Kernel) | Read/Write |
-| `3` | `0x18` | User Data Segment | 3 (Userspace) | Read/Write |
-| `4` | `0x20` | User 64-bit Code Segment | 3 (Userspace) | Execute/Read (64-bit) |
+| `3` | `0x18` | User Data Segment | 3 (User) | Read/Write |
+| `4` | `0x20` | User 64-bit Code Segment | 3 (User) | Execute/Read (64-bit) |
 | `5-6`| `0x28` | Task State Segment (TSS) | 0 (Kernel) | 64-bit TSS (16 bytes) |
 
 ### Task State Segment (TSS)
-The TSS is essential in x86_64 for privilege level transitions (Ring 3 -> Ring 0). Tsukasa configures:
-- `rsp0`: Points to the top of the current task's kernel stack. When a user process triggers a syscall or interrupt, the CPU hardware automatically loads `RSP` from `rsp0`.
-- `ist1` (Interrupt Stack Table): Configured for dedicated Double Fault (`#DF`) exception stack recovery.
+Configures `rsp0` to point to the active task's kernel stack. When a privilege transition occurs from Ring 3 to Ring 0 via system calls or hardware interrupts, the processor loads its stack pointer from `rsp0`. An Interrupt Stack Table (`ist1`) is reserved for Double Fault (`#DF`) recovery.
 
 ### Interrupt Descriptor Table (IDT)
-The IDT contains 256 entries (`gate_descriptor_t`), pointing to assembly interrupt service routine (ISR) stubs in `arch/x86_64/cpu/isr.asm`:
-- **Vectors 0 to 31:** CPU Exceptions (e.g. `#DE` Divide Error, `#PF` Page Fault, `#GP` General Protection Fault, `#DF` Double Fault).
-- **Vectors 32 to 47:** Hardware IRQs (re-mapped from 8259 PIC / APIC).
-- **Vector 0x80 (128):** Legacy 32-bit software interrupt gateway (`int 0x80`).
+Contains 256 interrupt gates pointing to assembly stubs in `arch/x86_64/cpu/isr.asm`:
+* Vectors 0 to 31: Hardware and CPU exceptions (`#DE`, `#PF`, `#GP`, `#DF`).
+* Vectors 32 to 47: Re-mapped legacy PIC hardware interrupts.
+* Vectors 48 to 255: APIC interrupts, IPIs, and device vectors.
 
 ---
 
-## Interrupt Handling & Hardware IRQs
+## Interrupt Architecture: ACPI, APIC, and PIC
 
-### Dual 8259 PIC (Programmable Interrupt Controller)
-To prevent hardware IRQs from colliding with CPU exceptions (0x00 to 0x1F), `drv/pic.c` remaps the Master and Slave 8259 PICs:
-- **Master PIC (Ports 0x20 / 0x21):** Remapped from vector `0x08` to `0x20` (IRQs 0 to 7 -> INT 32 to 39).
-- **Slave PIC (Ports 0xA0 / 0xA1):** Remapped from vector `0x70` to `0x28` (IRQs 8 to 15 -> INT 40 to 47).
+### ACPI Parser (`drv/acpi.c`)
+Probes the Root System Description Pointer (RSDP) passed by Limine:
+* Parses the RSDT/XSDT root tables.
+* Reads the Multiple APIC Description Table (MADT) to enumerate Local APICs, I/O APICs, and Interrupt Source Overrides.
+* Reads the Fixed ACPI Description Table (FADT) to retrieve hardware power management ports (PM1a control register for ACPI shutdown).
 
-```
-IRQ 0  (INT 32) -> PIT 8254 Timer Tick (Preemptive Scheduler)
-IRQ 1  (INT 33) -> PS/2 Keyboard Input
-IRQ 4  (INT 36) -> COM1 Serial Port Data
-IRQ 8  (INT 40) -> RTC Real-Time Clock
-IRQ 11 (INT 43) -> PCI Network Interface (E1000 / VirtIO)
-IRQ 12 (INT 44) -> PS/2 Mouse Input
-IRQ 14 (INT 46) -> Primary ATA IDE Controller
-IRQ 15 (INT 47) -> Secondary ATA IDE Controller
-```
+### I/O APIC and Local APIC (`drv/ioapic.c`, `drv/lapic.c`)
+* Local APIC: Configured for timer calibration, spurious vector handling, and Inter-Processor Interrupts (IPI).
+* I/O APIC: Routes PCI and motherboard hardware interrupt pins directly to CPU interrupt vectors, avoiding IRQ sharing bottlenecks.
 
-### Local APIC & SMP Bringup
-- `drv/lapic.c` detects and initializes the Local Advanced Programmable Interrupt Controller (LAPIC).
-- `sys/smp.c` configures Bootstrap Processor (BSP) structures and enumerates Application Processors (APs) reported by Limine.
+### Dual 8259 PIC Fallback (`drv/pic.c`)
+On legacy platforms or prior to APIC routing, the 8259 PICs are remapped to prevent vector conflicts with exceptions:
+* Master PIC (Ports `0x20` / `0x21`): Vectors `0x20` to `0x27` (IRQs 0 to 7).
+* Slave PIC (Ports `0xA0` / `0xA1`): Vectors `0x28` to `0x2F` (IRQs 8 to 15).
 
 ---
 
-## Timers & Real-Time Clock
+## Timers and Real-Time Clock
 
 ### Programmable Interval Timer (PIT 8254)
-`drv/pit.c` initializes the Intel 8254 PIT in Mode 3 (Square Wave Generator) on Channel 0 (Port `0x40`).
-- Base Oscillator Frequency: $1,193,182\text{ Hz}$.
-- Tsukasa configures a divisor for **$100\text{ Hz}$** ($10\text{ ms}$ interval).
-- Each timer tick increments the system `process_ticks()` counter and triggers `process_schedule_tick()` for preemptive scheduling.
+`drv/pit.c` configures Channel 0 in Mode 3 (Square Wave Generator) with a divisor generating a 100 Hz timer tick (10 ms period). Each tick triggers the preemptive scheduler and updates process execution accounting.
 
-### Motorola MC146818 RTC (Real-Time Clock)
-`drv/rtc.c` reads CMOS registers (Ports `0x70` and `0x71`) to obtain UTC wall time:
-- Reads Year, Month, Day, Hour, Minute, Second.
-- Handles BCD (Binary Coded Decimal) conversion and 12/24-hour mode translation.
-- Provides UTC timestamps for filesystem metadata, logs, and GUI clock display.
+### Real-Time Clock (RTC)
+`drv/rtc.c` accesses CMOS registers (ports `0x70` and `0x71`) to retrieve real-time UTC year, month, day, hour, minute, and second, translating BCD values for the VFS and `date` utility.
 
 ---
 
-## PCI Bus Enumeration
+## PCI Bus Enumeration and Block Storage
 
-`dev/pci.c` implements standard PCI Type 1 Configuration Space access via I/O ports `0xCF8` (Configuration Address) and `0xCFC` (Configuration Data).
-- Scans all 256 buses, 32 devices per bus, and 8 functions per device.
-- Reads Vendor ID, Device ID, Class/Subclass, Header Type, Interrupt Line, and Base Address Registers (BAR0 to BAR5).
-- Automatically detects:
-  - **Intel 82540EM / 82545EM Gigabit Ethernet:** Vendor `0x8086`, Device `0x100E` / `0x100F`
-  - **VirtIO Network Device:** Vendor `0x1AF4`, Device `0x1000`
-  - **IDE / ATA Controllers:** Class `0x01`, Subclass `0x01`
+### PCI Configuration Access (`dev/pci.c`)
+Implements standard Type 1 configuration space access over I/O ports `0xCF8` and `0xCFC`, scanning all 256 buses to detect:
+* Intel 82540EM / 82545EM Gigabit Ethernet NICs
+* VirtIO Network adapters
+* IDE / ATA controllers
+
+### Block Device Subsystem (`drv/blockdev.c`, `drv/diskmgr.c`)
+Provides a uniform abstraction layer for block-oriented storage devices. Integrates the ATA driver (`drv/ata.c`) to expose raw disk devices under `/dev/ata0` and partitions under `/dev/ata0p1`.
 
 ---
 
 ## Early Diagnostic Serial Port
 
-`drv/serial.c` initializes the standard PC COM1 serial port at I/O base `0x3F8`:
-- Baud Rate: **$115200\text{ baud}$** (Divisor `1`).
-- Line Protocol: **8N1** (8 data bits, no parity, 1 stop bit).
-- FIFO enabled with 14-byte threshold.
-- Integrated with `include/kprintf.h` so all kernel log messages (`[boot]`, `[pmm]`, `[vfs]`, etc.) stream to the host terminal when running QEMU with `-serial stdio`.
+`drv/serial.c` initializes the COM1 UART at `0x3F8` with 115200 baud, 8 data bits, no parity, and 1 stop bit. Kernel messages formatted via `include/kprintf.h` write synchronously to this port for debugging via QEMU's `-serial stdio`.
+

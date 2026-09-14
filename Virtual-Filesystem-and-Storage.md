@@ -1,14 +1,14 @@
-﻿# Virtual Filesystem & Storage
+# Virtual Filesystem and Storage
 
 Tsukasa provides a unified **Virtual File System (VFS)** that abstracts diverse storage media, in-memory filesystems, hardware devices, and kernel introspection pseudo-filesystems behind a standard POSIX-compatible API.
 
 ---
 
-## 1. VFS Architecture & Mount Table
+## 1. VFS Architecture and Mount Table
 
 The VFS router (`fs/vfs.c`, `fs/vfs.h`) normalizes file paths, resolves mount points, and manages file descriptors.
 
-```
+```text
                                   +-------------------+
                                   |     VFS Router    |
                                   +-------------------+
@@ -17,31 +17,31 @@ The VFS router (`fs/vfs.c`, `fs/vfs.h`) normalizes file paths, resolves mount po
          |                 |                |                 |                 |
          v                 v                v                 v                 v
    +-----------+     +-----------+    +-----------+     +-----------+     +-----------+
-   |   FAT12   |     |   MemFS   |    |   FAT32   |     |  Procfs   |     |   Sysfs   |
-   | (initrd)  |     |  (/tmp)   |    |  (/disk)  |     |  (/proc)  |     |  (/sys)   |
+   |   FAT12   |     |   MemFS   |    |   FAT32   |     |   DevFS   |     |  Proc/Sys |
+   | (initrd)  |     |  (/tmp)   |    |  (/disk)  |     |  (/dev)   |     | Introspect|
    +-----------+     +-----------+    +-----------+     +-----------+     +-----------+
          |                 |                |                 |                 |
-     Root `/`       Volatile RAM       ATA IDE HDD       Kernel Stats       Device Tree
+     Root `/`       Volatile RAM       ATA IDE HDD       Device Nodes       Kernel Stats
 ```
 
 ### Mount Points
 | Path | Filesystem | Backing Medium | Access Mode | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `/` | **FAT12** / BootFS | Ramdisk (`initrd.img`) | Read-Only | System binaries, icons, fonts, wallpapers, config |
-| `/tmp` | **MemFS** | Dynamic TLSF Heap | Read/Write | Volatile temporary files, screenshots, shell pipes |
+| `/tmp` | **MemFS** | Dynamic TLSF Heap | Read/Write | Volatile temporary files, Unix sockets (`vanilla.sock`), shell pipes |
 | `/disk` | **FAT32** | ATA IDE Hard Disk | Read/Write | Persistent primary storage partition (when detected) |
 | `/proc` | **Procfs** | Dynamic Synthetic | Read-Only | Real-time process and kernel statistics |
 | `/sys` | **Sysfs** | Dynamic Synthetic | Read-Only | Hardware bus, CPU, and device driver introspection |
-| `/dev` | **DevFS** | Device Nodes | Read/Write | Character/block devices (`/dev/fb0`, `/dev/null`, etc.) |
+| `/dev` | **DevFS** | Device Nodes | Read/Write | Character and block devices (`/dev/fb0`, `/dev/input/event0`, `/dev/null`, etc.) |
 
 ---
 
 ## 2. Per-Process File Descriptors
 
-Each process in Tsukasa contains a table of up to **32 open file descriptors** (`fds[32]`):
-- **Standard Streams:** FD `0` (`stdin`), FD `1` (`stdout`), FD `2` (`stderr`).
-- **Inheritance:** Child processes inherit parent file descriptors during `spawn`/`exec`.
-- **Duplication & Re-direction:** `vfs_dup()` and `vfs_dup2()` enable standard I/O redirection.
+Each process in Tsukasa contains an open file descriptor table (`fds`):
+* Standard Streams: FD `0` (`stdin`), FD `1` (`stdout`), FD `2` (`stderr`).
+* Inheritance: Child processes inherit parent file descriptors during `spawn` or `exec`.
+* Redirection: `vfs_dup()` and `vfs_dup2()` enable pipeline and file redirections in the `tsh` shell.
 
 ### Open Flags (`vfs_open_flags`)
 ```c
@@ -92,35 +92,35 @@ int    vfs_list(const char *dir, char names[][VFS_NAME_MAX], int max);
 
 ---
 
-## 4. Filesystem Drivers
+## 4. Filesystem Drivers and Endpoints
 
 ### 1. FAT12 Ramdisk Driver (`fs/fat12.c`)
-- Parses standard DOS FAT12 boot sectors, BPB (BIOS Parameter Block), File Allocation Tables, and 32-byte root directory entries.
-- Directly mounts the memory-loaded `initrd.img` containing core applications, wallpapers, system icons, and manual pages.
+Parses standard DOS FAT12 boot sectors, BPB (BIOS Parameter Block), File Allocation Tables, and 32-byte root directory entries. Mounts the memory-loaded `initrd.img` containing core applications, wallpapers, and fonts.
 
 ### 2. FAT32 ATA Disk Driver (`fs/fat32.c`, `drv/ata.c`)
-- Communicates with IDE controllers via **ATA PIO Mode** (Ports `0x1F0` to `0x1F7` for Primary, `0x170` to `0x177` for Secondary).
-- Implements the ATA `IDENTIFY` command and LBA28 sector read/write operations.
-- Parses Master Boot Record (MBR) partition tables and mounts detected FAT32 partitions at `/disk`.
+Communicates with IDE controllers via ATA PIO Mode and LBA28 sector operations. Parses MBR partitions and mounts detected FAT32 partitions at `/disk`.
 
 ### 3. MemFS In-Memory Filesystem (`fs/memfs.c`)
-- A dynamic RAM-backed filesystem mounted at `/tmp`.
-- Files grow dynamically using blocks allocated from the TLSF kernel heap.
-- Enables writable scratch storage, shell output redirection, and instant screenshot capturing without disk writes.
+A dynamic RAM-backed filesystem mounted at `/tmp`. Files grow dynamically using blocks allocated from the TLSF heap. Serves as the rendezvous directory for the Vanilla display server socket (`/tmp/vanilla.sock`) and pipe buffers.
 
-### 4. Procfs Introspection (`fs/procfs.c`)
-Dynamic synthetic text files providing real-time system state:
-- `/proc/version`: Tsukasa kernel version, build timestamp, and compiler info.
-- `/proc/status`: Total process count, active scheduling queues, system ticks.
-- `/proc/meminfo`: Physical frames (total/free/used), TLSF heap pool and allocation bytes.
-- `/proc/mounts`: Active mount table, filesystem drivers, and mount options.
-- `/proc/<pid>/status`: State, priority, CPU ticks, parent PID, TTY ID, and open file counts for a specific process.
-- `/proc/<pid>/cmdline`: Command line arguments for process `<pid>`.
+### 4. DevFS (`fs/devfs.c`, `/dev`)
+Provides access to hardware devices and kernel facilities:
+* `/dev/fb0`: Linear framebuffer device supporting `mmap`, `FBIOGET_VSCREENINFO`, and `FBIOGET_FSCREENINFO`.
+* `/dev/input/event0`: Linux-compatible input event stream delivering keyboard and mouse events.
+* `/dev/ata0`, `/dev/ata0p1`: Raw block devices for ATA drives and partitions.
+* `/dev/null`: Discards all writes; returns EOF on reads.
+* `/dev/zero`: Provides infinite stream of zero bytes.
+* `/dev/urandom`: Hardware pseudo-random number generator stream.
 
-### 5. DevFS (`/dev`)
-Provides standard device endpoints:
-- `/dev/fb0`: Framebuffer device node (supporting `FBIOGET_VSCREENINFO`, `FBIOGET_FSCREENINFO`, and `mmap`).
-- `/dev/tty`, `/dev/tty0` to `/dev/tty3`: Virtual terminal device nodes.
-- `/dev/null`: Discards all writes; returns EOF on reads.
-- `/dev/zero`: Provides infinite stream of zero bytes.
-- `/dev/random`, `/dev/urandom`: Hardware entropy PRNG streams.
+### 5. TAR Archive Extractor (`fs/tar.c`)
+Kernel archive extractor capable of parsing ustar headers to extract initial system environments and packages.
+
+---
+
+## 5. Storage and Disk Tooling (`tsukasa-disktools`)
+
+* `fdisk`: Partition table editor capable of creating and modifying MBR and GPT partition tables on raw block devices (`/dev/ata0`).
+* `mkfs.fat32`: Userland utility to format disk partitions with FAT32.
+* `mkfs.ext2`: Userland utility to format disk partitions with ext2.
+* `installer`: System installation utility that writes Limine boot stages and deploys Tsukasa to target hard disks.
+

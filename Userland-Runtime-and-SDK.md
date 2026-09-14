@@ -1,105 +1,107 @@
-﻿# Userland Runtime & SDK
+# Userland Runtime, Utilities, and Software Ecosystem
 
-Tsukasa provides a freestanding userspace environment that includes a custom standard C library replacement (`libc`), a native UI toolkit (`libui` / `libwidget`), and a comprehensive suite of built-in GUI and CLI applications.
-
----
-
-## 1. Freestanding C Standard Library
-
-Because Tsukasa compiles with `-nostdlib` and `-ffreestanding`, all standard POSIX and C runtime headers are custom-implemented in `user/lib/` and `user/include/`:
-
-### Formatted I/O & Streams (`<stdio.h>`)
-- `printf(const char *fmt, ...)`, `snprintf()`, `sprintf()`
-- `puts(const char *s)`, `putchar(int c)`, `getchar(void)`
-- `fopen(const char *path, const char *mode)`, `fread()`, `fwrite()`, `fclose()`, `fseek()`, `ftell()`
-
-### Memory Allocation & Utilities (`<stdlib.h>`)
-- `malloc(size_t size)`, `free(void *ptr)`, `calloc()`, `realloc()`
-- `atoi(const char *str)`, `strtol()`, `abs()`, `rand()`
-- `exit(int status)`, `abort()`
-
-### String & Memory Manipulation (`<string.h>`)
-- `strlen()`, `strcpy()`, `strncpy()`, `strcat()`, `strncat()`, `strcmp()`, `strncmp()`
-- `strchr()`, `strrchr()`, `strstr()`, `strdup()`
-- `memcpy()`, `memset()`, `memmove()`, `memcmp()`
-
-### POSIX System Calls (`<unistd.h>`, `<fcntl.h>`, `<signal.h>`, `<time.h>`)
-- `read()`, `write()`, `close()`, `lseek()`, `dup()`, `dup2()`, `pipe()`, `sleep()`, `usleep()`
-- `getcwd()`, `chdir()`, `open()`, `fcntl()`, `stat()`, `fstat()`
-- `mmap()`, `munmap()`, `poll()`, `ioctl()`, `signal()`, `kill()`, `sigaction()`
+Tsukasa provides a freestanding userspace environment that includes a standard C library implementation (`tsukasa-libc`), an application runtime linker script and CRT startup, a suite of standalone POSIX command-line utilities (`tsukasa-coreutils`), storage management tools (`tsukasa-disktools`), and an ecosystem of ported third-party software (`tsukasa-ports`).
 
 ---
 
-## 2. GUI Toolkit (`libui` & `libwidget`)
+## 1. Standalone C Standard Library (`tsukasa-libc`)
 
-The Tsukasa GUI SDK (`user/include/libui.h`, `libwidget.h`) simplifies building interactive desktop applications.
+The standard C library in Tsukasa is located in `tsukasa-libc/` and compiles into static archives (`libc.a` and `libm.a`):
 
-### Application Lifecycle & Event Loop
-```c
-#include <libui.h>
-#include <libwidget.h>
+### Formatted I/O and Streams (`<stdio.h>`)
+* `printf(const char *fmt, ...)`, `snprintf()`, `sprintf()`, `vsnprintf()`
+* `sscanf(const char *str, const char *fmt, ...)`
+* `puts(const char *s)`, `putchar(int c)`, `getchar(void)`
+* `fopen(const char *path, const char *mode)`, `fread()`, `fwrite()`, `fclose()`, `fseek()`, `ftell()`
 
-int main(void) {
-    // 1. Create a window
-    ui_window_t *win = ui_window_create("My App", 100, 100, 320, 240, UI_WINDOW_DEFAULT);
-    if (!win) return -1;
+### Memory Allocation and Process Utilities (`<stdlib.h>`)
+* Dynamic heap allocator: `malloc(size_t size)`, `free(void *ptr)`, `calloc()`, `realloc()`
+* Number parsing: `strtol()`, `strtod()`, `atoi()`
+* System control: `exit(int status)`, `abort()`, `abs()`, `rand()`
 
-    // 2. Add widgets
-    ui_button_t *btn = ui_button_create(win, 20, 40, 120, 30, "Click Me");
+### String Operations (`<string.h>`)
+* `strlen()`, `strcpy()`, `strncpy()`, `strcat()`, `strncat()`, `strcmp()`, `strncmp()`
+* `strchr()`, `strrchr()`, `strstr()`, `strdup()`, `strtok()`
+* `memcpy()`, `memset()`, `memmove()`, `memcmp()`
 
-    // 3. Event Loop
-    ui_event_t event;
-    while (ui_window_get_event(win, &event)) {
-        if (event.type == UI_EVENT_CLOSE)
-            break;
-        if (event.type == UI_EVENT_CLICK && event.widget_id == btn->id)
-            ui_show_message(win, "Button clicked!");
-    }
+### Floating-Point Math (`<math.h>`, `libm.a`)
+* Full freestanding IEEE 754 math implementations: `sin()`, `cos()`, `tan()`, `asin()`, `acos()`, `atan()`, `atan2()`
+* `sqrt()`, `pow()`, `exp()`, `log()`, `floor()`, `ceil()`, `fabs()`
 
-    ui_window_destroy(win);
-    return 0;
-}
-```
+### System Calls and POSIX Bindings
+* `<unistd.h>`: `read()`, `write()`, `close()`, `lseek()`, `dup()`, `dup2()`, `pipe()`, `sleep()`, `usleep()`, `getcwd()`, `chdir()`
+* `<fcntl.h>`: `open()`, `creat()`, `fcntl()`
+* `<sys/socket.h>`: `socket()`, `bind()`, `connect()`, `listen()`, `accept()`, `send()`, `recv()`, `poll()`
+* `<sys/mman.h>`: `mmap()`, `munmap()`
+* `<sys/wait.h>`: `wait()`, `waitpid()`
 
-### UI Widgets Supported
-- **`ui_button`:** Rounded interactive buttons with hover, active press states, and click callbacks.
-- **`ui_label`:** Multi-line text labels with customizable foreground/background colors.
-- **`ui_textbox`:** Single-line and multi-line editable text inputs with caret positioning.
-- **`ui_canvas`:** Custom drawing area for games, charts, or image rendering.
-- **`ui_scrollbar`:** Vertical and horizontal scrollbars for large document views.
+### Application Runtime Startup (`crt0.o`)
+User applications link against `tsukasa-libc/crt/crt0.o`. The startup routine sets up the stack frame, extracts `argc`, `argv`, and `envp` passed by the kernel exec routine, calls `main()`, and invokes `exit()` with the returned status code.
 
 ---
 
-## 3. Built-in GUI Applications
+## 2. Tsukasa Coreutils (`tsukasa-coreutils`)
 
-Tsukasa includes a full desktop application suite located in `user/apps/`:
+Tsukasa provides a suite of standalone POSIX command-line utilities located in `tsukasa-coreutils/src/`:
 
-| Application | Entry File | Description |
-| :--- | :--- | :--- |
-| **Notepad** | `notepad_gui.c` | Multi-line text editor supporting file opening, editing, and saving to `/tmp` or `/disk`. |
-| **File Manager** | `filemgr_gui.c` | Graphical directory browser supporting navigation through `/`, `/tmp`, `/proc`, `/sys`, and `/disk`. |
-| **Calculator** | `calc_gui.c` | Arithmetic calculator with numeric keypad and expression evaluation. |
-| **Terminal** | `terminal_gui.c` | Graphical terminal emulator running an interactive Tsukasa shell session. |
-| **Settings** | `settings_gui.c` | Theme customization panel: accent color picker, solid/gradient mode, and wallpaper selector. |
-| **Diagnostics** | `diagnostics_gui.c` | Task manager displaying live CPU usage, physical memory stats, heap metrics, and process table. |
-| **Network Manager** | `network_gui.c` | Interface inspector showing MAC address, IP, gateway, DNS, and built-in ping tool. |
-| **About Tsukasa** | `about_gui.c` | Identity window displaying anime banner, OS version, kernel build date, and creator credits. |
+### File Inspection and Manipulation
+* `ls`: Lists directory contents with permissions, size, and type indicators.
+* `cat`: Concatenates files and streams them to standard output.
+* `head`: Displays the first N lines of a file.
+* `tail`: Displays the last N lines of a file.
+* `wc`: Counts lines, words, and byte counts.
+* `cp`: Copies files and directories across filesystems.
+* `mv`: Moves or renames files.
+* `rm`: Unlinks files.
+* `mkdir`: Creates new directories.
+* `touch`: Updates file timestamps or creates empty files.
+
+### Text Processing
+* `grep`: Searches regular text patterns across files or piped streams.
+* `cut`: Extracts selected fields or byte columns from text lines.
+* `sort`: Sorts lines of text alphabetically or numerically.
+* `uniq`: Filters out repeated adjacent lines.
+
+### System and Process Management
+* `ps`: Displays the current process table with PID, parent PID, state, and priority.
+* `kill`: Sends signals (`SIGTERM`, `SIGKILL`, `SIGINT`) to target processes.
+* `free`: Reports physical memory, used frames, and heap allocation metrics.
+* `date`: Prints current UTC date and time from the RTC clock.
+* `uname`: Prints kernel version, architecture, and system identity.
+* `sysfetch`: Displays system hardware specifications, memory statistics, and an ASCII logo.
+* `poweroff`: Shuts down the machine via ACPI.
+* `reboot`: Restarts the system via the keyboard controller or ACPI reset.
+
+### Tsukasa Interactive Shell (`tsh`)
+The system shell provides:
+* Interactive command line prompt with editable line history.
+* Command execution with argument parsing.
+* Pipe redirection (`cmd1 | cmd2`).
+* File input and output redirection (`cmd > file`, `cmd < file`, `cmd >> file`).
+* Built-in commands: `cd`, `pwd`, `help`, `history`, `exit`.
 
 ---
 
-## 4. Command-Line Suite & Tsukasa Shell
+## 3. Storage and Disk Management (`tsukasa-disktools`)
 
-The Tsukasa shell (`shinit`, `user/lib/shell.c`) provides an interactive command environment supporting pipes (`|`) and file redirections (`>`, `<`):
+Storage partition and filesystem management tools are located in `tsukasa-disktools/`:
+* `fdisk`: Inspects, creates, and modifies MBR and GPT partition tables on raw block devices (`/dev/ata0`).
+* `mkfs.fat32`: Formats target disk partitions with the FAT32 filesystem.
+* `mkfs.ext2`: Formats target disk partitions with the Second Extended Filesystem (ext2).
+* `installer`: Automated system installation tool that partitions a raw target disk, creates boot records, installs Limine stages, and copies kernel and root files.
 
-### Built-in CLI Utilities
-- `sysfetch`: Displays an ASCII art banner, OS architecture, uptime, memory usage, and kernel version.
-- `cat [file]`: Concatenates and prints file contents to standard output.
-- `grep [pattern] [file]`: Searches for matching lines within text streams or files.
-- `sort [file]`: Sorts lines of text alphabetically.
-- `date`: Prints current UTC date and time from the RTC clock.
-- `man [command]`: Displays manual pages for system commands and APIs.
-- `pwd` / `echo`: Prints current working directory / outputs string arguments.
-- `ping [ip/host]`: Sends ICMP echo requests to verify network connectivity.
-- `net [info|dhcp]`: Displays network interface configuration or triggers DHCP lease acquisition.
-- `telnet [host] [port]`: Interactive TCP stream client.
-- `abi-test`: Runs the system call ABI validation and self-test suite.
+---
+
+## 4. Ported Software (`tsukasa-ports`)
+
+Tsukasa includes ports of real-world software packages built against `tsukasa-libc`:
+
+### Doom (`ports/doom/`)
+Native port of Doom using `doomgeneric`. The port renders to Tsukasa's framebuffer via memory-mapped video devices and samples keyboard events through the POSIX input layer. Game assets are loaded from `doom1.wad`.
+
+### Lua 5.4.7 (`ports/lua/`)
+The standard Lua scripting language runtime and compiler (`lua` and `luac`) compiled for Tsukasa. Provides a standalone interactive Lua REPL and full scripting capabilities.
+
+### Tiny C Compiler (`ports/tcc/`)
+Infrastructure for compiling C programs directly on Tsukasa using TCC.
+

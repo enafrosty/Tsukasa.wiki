@@ -1,10 +1,10 @@
-﻿# Syscall ABI Reference
+# System Call ABI Reference
 
-Tsukasa provides a multiplexed system call Application Binary Interface (ABI) designed for high extensibility, minimal syscall vector pollution, and clean domain segregation.
+Tsukasa supports two complementary system call interfaces on x86_64: a flat POSIX-numbered dispatch table (`syscall/syscall_table.c`) designed for standard C runtimes, and a domain-multiplexed interface (`syscall/syscall.c`) for kernel-level subsystem management.
 
 ---
 
-## Invocation & Register Calling Convention
+## Invocation and Register Calling Convention
 
 On x86_64, system calls are invoked via the CPU instruction:
 
@@ -12,110 +12,90 @@ On x86_64, system calls are invoked via the CPU instruction:
 syscall
 ```
 
-The kernel configures MSR registers (`STAR`, `LSTAR`, `SFMASK`) during CPU bringup to point directly to `syscall_entry.s`.
+The kernel configures MSR registers (`STAR`, `LSTAR`, `SFMASK`) during CPU bringup to point directly to `arch/x86_64/cpu/syscall_entry.asm`.
 
-### Register Assignment (`x86_64`)
+### Register Assignment (x86_64 System V Calling Convention)
 | Register | Purpose |
 | :--- | :--- |
-| `RAX` | **Top-Level Syscall Number** (`SYS_GUI`, `SYS_FS`, `SYS_SYSTEM`, etc.) |
-| `RDI` | **Sub-Command ID** (Command Code within the domain) |
-| `RSI` | **Argument 1** (Pointer, integer, or structure reference) |
-| `RDX` | **Argument 2** |
-| `R10` | **Argument 3** (Replaces `RCX`, which is clobbered by `syscall`) |
-| `R8`  | **Argument 4** |
-| `R9`  | **Argument 5** |
-| `RAX` (Output) | **Return Value** (>= 0 on success, negative error code on failure) |
+| `RAX` | System Call Number (or Top-Level Domain Number) |
+| `RDI` | First Parameter (or Sub-Command ID) |
+| `RSI` | Second Parameter |
+| `RDX` | Third Parameter |
+| `R10` | Fourth Parameter (replaces `RCX`, which is overwritten by `syscall`) |
+| `R8` | Fifth Parameter |
+| `R9` | Sixth Parameter |
+| `RAX` (Output) | Return Value (non-negative on success, negative error code on failure) |
 
 ---
 
-## Top-Level Syscall Domains
+## 1. Flat POSIX System Call Table
 
-| Syscall ID | Macro Name | Description |
-| :--- | :--- | :--- |
-| `0` | `SYS_YIELD` | Voluntarily relinquish CPU timeslice |
-| `1` | `SYS_EXIT` | Terminate calling process with exit code |
-| `2` | `SYS_SHM_CREATE` | Allocate new Shared Memory segment |
-| `3` | `SYS_SHM_ATTACH` | Map Shared Memory segment into address space |
-| `4` | `SYS_SHM_DETACH` | Unmap Shared Memory segment from address space |
-| `5` | `SYS_SHM_DESTROY` | Release Shared Memory segment |
-| `6` | `SYS_GUI` | Multiplexed Graphical User Interface operations |
-| `7` | `SYS_FS` | Multiplexed Virtual File System operations |
-| `8` | `SYS_SYSTEM` | Multiplexed Process, TTY, Network, and System operations |
+The flat POSIX table (`syscall/syscall_table.c`) maps Linux-compatible x86_64 system call numbers directly to kernel handlers, allowing standard code structures in `tsukasa-libc`:
 
----
-
-## 1. GUI Subsystem Commands (`SYS_GUI = 6`)
-
-| Sub-Command ID | Macro Name | Arguments | Description |
+| Syscall Number | Syscall Name | Parameter Signature | Description |
 | :--- | :--- | :--- | :--- |
-| `0` | `GUI_CMD_NOP` | none | Null operation |
-| `1` | `GUI_CMD_WINDOW_CREATE` | `(title, x, y, w, h, flags)` | Creates a new managed window and returns window handle |
-| `2` | `GUI_CMD_DRAW_RECT` | `(handle, x, y, w, h, color)` | Draws filled rectangle within window coordinates |
-| `3` | `GUI_CMD_DRAW_STRING` | `(handle, x, y, str, fg, bg)` | Draws text using system 8x8 font |
-| `4` | `GUI_CMD_MARK_DIRTY` | `(handle, x, y, w, h)` | Schedules a window region for compositor refresh |
-| `5` | `GUI_CMD_GET_EVENT` | `(handle, &event_out)` | Retrieves next pending user input event |
-| `6` | `GUI_CMD_DRAW_ROUNDED_RECT_FILLED` | `(handle, x, y, w, h, radius, color)` | Draws filled rounded rectangle with anti-aliasing |
-| `7` | `GUI_CMD_DRAW_IMAGE` | `(handle, x, y, &img_desc)` | Blits raw image buffer |
-| `8` | `GUI_CMD_GET_STRING_WIDTH` | `(str)` | Returns rendered pixel width of string |
-| `9` | `GUI_CMD_GET_FONT_HEIGHT` | none | Returns default font height in pixels |
-| `10` | `GUI_CMD_DRAW_STRING_BITMAP` | `(handle, x, y, str, fg, bg)` | Draws bitmap text |
-| `11` | `GUI_CMD_DRAW_STRING_SCALED` | `(handle, x, y, str, scale, fg, bg)` | Draws scaled typography |
-| `14` | `GUI_CMD_WINDOW_SET_RESIZABLE` | `(handle, resizable_flag)` | Enables or disables window resize border |
-| `15` | `GUI_CMD_WINDOW_SET_TITLE` | `(handle, title)` | Updates window title text |
-| `17` | `GUI_CMD_WINDOW_DESTROY` | `(handle)` | Closes and destroys window |
-| `50` | `GUI_CMD_GET_SCREEN_SIZE` | `(&width_out, &height_out)` | Returns physical framebuffer dimensions |
+| `0` | `sys_read` | `(int fd, void *buf, size_t count)` | Reads data from file descriptor |
+| `1` | `sys_write` | `(int fd, const void *buf, size_t count)` | Writes data to file descriptor |
+| `2` | `sys_open` | `(const char *path, int flags, int mode)` | Opens or creates a file |
+| `3` | `sys_close` | `(int fd)` | Closes an open file descriptor |
+| `4` | `sys_stat` | `(const char *path, struct stat *buf)` | Retrieves file metadata by path |
+| `5` | `sys_fstat` | `(int fd, struct stat *buf)` | Retrieves file metadata by descriptor |
+| `7` | `sys_poll` | `(struct pollfd *fds, nfds_t nfds, int timeout)` | Polls multiple descriptors for events |
+| `8` | `sys_lseek` | `(int fd, off_t offset, int whence)` | Repositions file offset |
+| `9` | `sys_mmap` | `(void *addr, size_t len, int prot, int flags, int fd, off_t off)` | Maps virtual memory |
+| `11` | `sys_munmap` | `(void *addr, size_t len)` | Unmaps virtual memory |
+| `16` | `sys_ioctl` | `(int fd, unsigned long req, void *arg)` | Device-specific I/O control |
+| `22` | `sys_pipe` | `(int pipefd[2])` | Creates unidirectional pipe |
+| `24` | `sys_yield` | `(void)` | Yields remaining timeslice |
+| `32` | `sys_dup` | `(int oldfd)` | Duplicates file descriptor |
+| `33` | `sys_dup2` | `(int oldfd, int newfd)` | Duplicates descriptor to target number |
+| `41` | `sys_socket` | `(int domain, int type, int protocol)` | Allocates network or Unix socket |
+| `42` | `sys_connect` | `(int fd, const struct sockaddr *addr, socklen_t len)` | Initiates connection |
+| `43` | `sys_accept` | `(int fd, struct sockaddr *addr, socklen_t *len)` | Accepts incoming connection |
+| `44` | `sys_sendto` | `(int fd, const void *buf, size_t len, int flags, ...)` | Sends socket datagram or stream |
+| `45` | `sys_recvfrom`| `(int fd, void *buf, size_t len, int flags, ...)` | Receives socket data |
+| `49` | `sys_bind` | `(int fd, const struct sockaddr *addr, socklen_t len)` | Binds socket to address |
+| `50` | `sys_listen` | `(int fd, int backlog)` | Sets socket into listening state |
+| `60` | `sys_exit` | `(int status)` | Terminates calling process |
+| `61` | `sys_wait4` | `(pid_t pid, int *status, int options, void *rusage)` | Waits for child process |
+| `62` | `sys_kill` | `(pid_t pid, int sig)` | Sends signal to process |
+| `79` | `sys_getcwd` | `(char *buf, size_t size)` | Retrieves current working directory |
+| `80` | `sys_chdir` | `(const char *path)` | Changes current working directory |
+| `83` | `sys_mkdir` | `(const char *path, mode_t mode)` | Creates directory |
+| `87` | `sys_unlink`| `(const char *path)` | Removes file link |
+| `202` | `sys_futex` | `(uint32_t *uaddr, int op, uint32_t val, ...)` | Fast user-space synchronization primitive |
 
 ---
 
-## 2. Virtual Filesystem Commands (`SYS_FS = 7`)
+## 2. Multiplexed Domain Dispatcher
 
-| Sub-Command ID | Macro Name | Arguments | Description |
-| :--- | :--- | :--- | :--- |
-| `1` | `FS_CMD_OPEN` | `(path, flags)` | Opens file with specified access flags |
-| `2` | `FS_CMD_READ` | `(fd, buf, count)` | Reads data from file descriptor |
-| `3` | `FS_CMD_WRITE` | `(fd, buf, count)` | Writes data to file descriptor |
-| `4` | `FS_CMD_CLOSE` | `(fd)` | Closes file descriptor |
-| `5` | `FS_CMD_SEEK` | `(fd, offset, whence)` | Repositions read/write file offset |
-| `6` | `FS_CMD_SIZE` | `(fd)` | Returns total file length in bytes |
-| `7` | `FS_CMD_CREATE` | `(path)` | Creates a new empty file |
-| `8` | `FS_CMD_LIST` | `(dir_path, names_out, max)` | Lists directory contents |
-| `9` | `FS_CMD_TELL` | `(fd)` | Returns current file read/write position |
-| `10` | `FS_CMD_STAT` | `(path, &stat_out)` | Retrieves metadata for path |
-| `11` | `FS_CMD_FSTAT` | `(fd, &stat_out)` | Retrieves metadata for open descriptor |
-| `12` | `FS_CMD_DUP` | `(oldfd)` | Duplicates file descriptor |
-| `13` | `FS_CMD_DUP2` | `(oldfd, newfd)` | Duplicates file descriptor to specific target |
-| `14` | `FS_CMD_PIPE` | `(pipefds[2])` | Creates unidirectional data pipe |
-| `15` | `FS_CMD_FCNTL` | `(fd, cmd, arg)` | Manipulates file descriptor flags |
-| `16` | `FS_CMD_GETCWD` | `(buf, size)` | Retrieves current working directory |
-| `17` | `FS_CMD_CHDIR` | `(path)` | Changes process current working directory |
-| `18` | `FS_CMD_IOCTL` | `(fd, request, arg)` | Device-specific control operations |
-| `19` | `FS_CMD_MMAP` | `(&mmap_req)` | Maps file or anonymous memory |
-| `20` | `FS_CMD_MUNMAP` | `(addr, length)` | Unmaps memory range |
-| `21` | `FS_CMD_POLL` | `(fds, nfds, timeout_ms)` | Polls multiple descriptors for I/O readiness |
+The kernel retains multiplexed gateways (`SYS_FS`, `SYS_SYSTEM`, `SYS_SHM_*`) used by internal subsystem drivers:
+
+### Top-Level Domains
+* `0`: `SYS_YIELD`
+* `1`: `SYS_EXIT`
+* `2`: `SYS_SHM_CREATE`
+* `3`: `SYS_SHM_ATTACH`
+* `4`: `SYS_SHM_DETACH`
+* `5`: `SYS_SHM_DESTROY`
+* `6`: `SYS_GUI` (Legacy in-kernel GUI operations)
+* `7`: `SYS_FS` (Multiplexed VFS operations)
+* `8`: `SYS_SYSTEM` (Process control, networking, time, themes)
 
 ---
 
-## 3. System & Process Commands (`SYS_SYSTEM = 8`)
+## Error Handling
 
-| Sub-Command ID | Macro Name | Arguments | Description |
-| :--- | :--- | :--- | :--- |
-| `1` | `SYSTEM_CMD_YIELD` | none | Yields CPU timeslice |
-| `2` | `SYSTEM_CMD_SPAWN` | `(path, args)` | Spawns a process |
-| `3` | `SYSTEM_CMD_EXEC` | `(path, args)` | Replaces current process with executable |
-| `4` | `SYSTEM_CMD_WAITPID` | `(pid, &status_out, options)` | Waits for child process state change |
-| `5` | `SYSTEM_CMD_KILL` | `(pid, sig)` | Sends signal to process |
-| `6` | `SYSTEM_CMD_SIGACTION` | `(sig, &act, &oldact)` | Registers signal disposition |
-| `7` | `SYSTEM_CMD_SIGPROCMASK`| `(how, set, &old_set)` | Modifies blocked signal mask |
-| `8` | `SYSTEM_CMD_SIGPENDING` | `(&pending_out)` | Inspects pending signals |
-| `9` | `SYSTEM_CMD_TTY_CREATE` | none | Creates a new virtual terminal |
-| `10`| `SYSTEM_CMD_TTY_SET_FG` | `(tty_id, pid)` | Sets foreground process group for TTY |
-| `17`| `SYSTEM_CMD_MEM_STATS` | `(&mem_stats_out)` | Retrieves system PMM and heap statistics |
-| `19`| `SYSTEM_CMD_NET_INIT` | none | Triggers network stack initialization |
-| `24`| `SYSTEM_CMD_NET_DHCP` | none | Initiates DHCP IP lease discovery |
-| `25`| `SYSTEM_CMD_NET_DNS_LOOKUP` | `(hostname, &ip_out)` | Resolves DNS hostname |
-| `26`| `SYSTEM_CMD_NET_PING` | `(ip, timeout, &rtt_out)` | Sends ICMP Echo Request |
-| `27`| `SYSTEM_CMD_NET_TCP_CONNECT`| `(ip, port, &sock_out)` | Establishes TCP connection |
-| `38`| `SYSTEM_CMD_SPAWN_EX` | `(&spawn_req)` | Spawns process with full I/O configuration |
-| `39`| `SYSTEM_CMD_TIME_GET` | `(&time_out)` | Retrieves current RTC UTC timestamp |
-| `100`| `SYSTEM_CMD_THEME_SET_ACCENT` | `(color)` | Updates desktop theme accent color |
-| `102`| `SYSTEM_CMD_THEME_SET_WALLPAPER` | `(path)` | Sets desktop wallpaper BMP |
+System call handlers return integers using negative error codes corresponding to standard POSIX errno values (`include/errno.h`):
+* `-EPERM` (`-1`): Operation not permitted
+* `-ENOENT` (`-2`): No such file or directory
+* `-ESRCH` (`-3`): No such process
+* `-EINTR` (`-4`): Interrupted system call
+* `-EIO` (`-5`): Input/output error
+* `-EBADF` (`-9`): Bad file descriptor
+* `-EAGAIN` (`-11`): Resource temporarily unavailable
+* `-ENOMEM` (`-12`): Out of memory
+* `-EFAULT` (`-14`): Bad memory address pointer
+* `-EINVAL` (`-22`): Invalid argument
+* `-ENOSYS` (`-38`): Function not implemented
+
