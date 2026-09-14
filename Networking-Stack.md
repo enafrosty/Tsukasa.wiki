@@ -1,4 +1,4 @@
-﻿# Networking Stack
+# Networking Stack
 
 Tsukasa incorporates a network stack combining native PCI hardware drivers, a unified Network Interface Card (NIC) abstraction layer, and a port of the **lwIP (Lightweight IP)** protocol suite.
 
@@ -90,23 +90,22 @@ The NIC manager tracks real-time traffic metrics:
 Tsukasa incorporates the **lwIP 2.x** stack to provide standards-compliant networking:
 
 ### Core Network Services
-1. **DHCP Client:** Automatically broadcasts DHCP Discover, receives Offer/Ack, and configures:
-   - Dynamic IPv4 address
-   - Subnet mask (e.g. `255.255.255.0`)
-   - Default Gateway router IP
-   - DNS Name Server IP
-2. **DNS Resolver:** Translates hostnames (e.g. `heyfrosty.space`) into IPv4 addresses via UDP port 53.
-3. **ICMP Echo (Ping):** Calculates round-trip time (RTT) in milliseconds for network diagnostics.
-4. **TCP / UDP Socket Layer:** Provides connection-oriented streams and datagram communication.
+* **DHCP Client:** Automatically broadcasts DHCP Discover, receives Offer/Ack, and configures:
+  * Dynamic IPv4 address
+  * Subnet mask (e.g. `255.255.255.0`)
+  * Default Gateway router IP
+  * DNS Name Server IP
+* **DNS Resolver:** Translates hostnames into IPv4 addresses via UDP port 53.
+* **ICMP Echo (Ping):** Calculates round-trip time (RTT) in milliseconds for network diagnostics.
+* **TCP / UDP Socket Layer:** Provides connection-oriented streams and datagram communication exposed through standard POSIX `sys_socket`, `sys_connect`, `sys_bind`, `sys_sendto`, and `sys_recvfrom` syscalls.
 
 ---
 
-## 5. Network Management & Utilities
+## 5. Network Management and Utilities
 
-Tsukasa includes both GUI and CLI networking tools:
+Tsukasa includes userland networking tools in `tsukasa-coreutils`:
+* **`ping <host>`:** Tests remote host connectivity with ICMP echo requests and latency measurement.
+* **`net [info|dhcp]`:** Prints interface configuration or triggers dynamic DHCP address lease acquisition.
+* **`fetch <url>`:** Basic HTTP client utility for downloading web content.
+* **`telnet <host> <port>`:** Opens an interactive bidirectional TCP stream session with remote servers.
 
-- **Network Manager GUI (`/apps/network`):** Displays link status, active IP address, MAC address, gateway, DNS server, and contains a ping diagnostic panel.
-- **`net info`:** Prints interface hardware configuration and IP parameters to the console.
-- **`net dhcp`:** Force-renews the DHCP lease.
-- **`ping <host>`:** Tests remote host connectivity with round-trip latency reporting.
-- **`telnet <host> <port>`:** Opens an interactive TCP terminal session with remote servers.

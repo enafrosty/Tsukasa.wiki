@@ -1,4 +1,4 @@
-﻿# Processes & Scheduler
+# Processes & Scheduler
 
 Tsukasa provides a preemptive multitasking kernel with a POSIX-compatible process abstraction, multi-level priority scheduling, thread context switching, POSIX signal handling, and Shared Memory (SHM) IPC.
 
@@ -156,38 +156,61 @@ process_switch_context:
 
 ---
 
-## 5. Signal Subsystem
+## 5. Kernel Synchronization and SMP Safety
+
+Tsukasa provides primitives designed for multi-core Symmetric Multiprocessing (SMP) and interrupt-safe synchronization:
+
+### Architectural Spinlocks (`include/spinlock.h`)
+* `spin_lock_irqsave(&lock, flags)`: Saves processor flags (`RFLAGS`) via `pushfq` and disables interrupts (`cli`) before acquiring the test-and-set spinlock.
+* `spin_unlock_irqrestore(&lock, flags)`: Releases the spinlock and restores the exact previous `RFLAGS` via `popfq` with compiler memory barriers (`"memory"`, `"cc"`). This prevents nested critical sections from prematurely re-enabling interrupts or modifying processor state.
+
+### Wait Queues (`sys/wait_queue.h`, `sys/wait_queue.c`)
+Used by VFS pipes, sockets, and device drivers to coordinate sleep and wakeup cycles without lost-wakeup race conditions:
+* `wait_queue_prepare_to_wait(h, entry)`: Acquires the queue spinlock with IRQ save, links the calling process, transitions state to `PROCESS_BLOCKED`, and unlocks the queue.
+* `wait_queue_finish_wait(h, entry)`: Removes the entry from the queue and restores the process to `PROCESS_RUNNING` upon returning from scheduler yield.
+* `wait_queue_wake_all(h)`: Wakes all blocked threads waiting on a condition and marks them `PROCESS_READY`.
+
+### Fast User-Space Mutexes (Futex, `sys/futex.c`)
+Provides high-performance userland synchronization via the `sys_futex` system call:
+* `FUTEX_WAIT`: Blocks the calling process on a 32-bit user memory address if the current value matches the expected integer.
+* `FUTEX_WAKE`: Wakes a specified number of waiter processes queued on the target physical address.
+
+---
+
+## 6. Signal Subsystem
 
 Tsukasa implements POSIX signals (`proc/signal.c`):
-- **64-bit Signal Mask (`signal_mask`):** Blocks specific signals from delivery.
-- **Pending Bitfield (`signal_pending`):** Stores queued signals.
-- **Signal Actions:**
-  - `SIGNAL_ACTION_DEFAULT` (`0`): Terminate process (`SIGINT`, `SIGKILL`, `SIGSEGV`).
-  - `SIGNAL_ACTION_IGNORE` (`1`): Discard signal without action.
-  - `SIGNAL_ACTION_HANDLER` (`2`): Transfers execution to registered user signal handler.
-- **Core Signals Supported:**
-  - `SIGINT` (2): Terminal interrupt (Ctrl+C).
-  - `SIGKILL` (9): Uncatchable immediate termination.
-  - `SIGUSR1` (10): Custom user-defined application signal.
-- **Syscall Controls:** `SYSTEM_CMD_KILL`, `SYSTEM_CMD_SIGACTION`, `SYSTEM_CMD_SIGPROCMASK`, `SYSTEM_CMD_SIGPENDING`.
+* 64-bit Signal Mask (`signal_mask`): Blocks specific signals from delivery.
+* Pending Bitfield (`signal_pending`): Stores queued signals.
+* Signal Actions:
+  * `SIGNAL_ACTION_DEFAULT` (`0`): Terminate process (`SIGINT`, `SIGKILL`, `SIGSEGV`).
+  * `SIGNAL_ACTION_IGNORE` (`1`): Discard signal without action.
+  * `SIGNAL_ACTION_HANDLER` (`2`): Transfers execution to registered user signal handler.
+* Core Signals Supported:
+  * `SIGINT` (2): Terminal interrupt (Ctrl+C).
+  * `SIGKILL` (9): Immediate termination.
+  * `SIGTERM` (15): Polite termination request.
+  * `SIGUSR1` (10): Custom user-defined application signal.
+* Syscall Controls: `sys_kill`, `sys_sigaction`, `sys_sigprocmask`.
 
 ---
 
-## 6. Shared Memory (SHM) IPC
+## 7. Shared Memory (SHM) IPC
 
-The SHM subsystem (`ipc/shm.c`) allows zero-copy inter-process communication:
-- `shm_create(size)`: Allocates contiguous physical pages and registers a global SHM ID.
-- `shm_attach(shm_id, addr)`: Maps the shared physical frames into the calling process's page table at the requested virtual address.
-- `shm_detach(shm_id)`: Unmaps the pages from the process page table.
-- `shm_destroy(shm_id)`: Frees the underlying physical pages once all attachments reach zero.
+The SHM subsystem (`ipc/shm.c`) allows inter-process communication:
+* `shm_create(size)`: Allocates contiguous physical pages and registers a global SHM identifier.
+* `shm_attach(shm_id, addr)`: Maps the shared physical frames into the calling process's page table at the requested virtual address.
+* `shm_detach(shm_id)`: Unmaps the pages from the process page table.
+* `shm_destroy(shm_id)`: Releases the underlying physical frames when all active attachments are detached.
 
 ---
 
-## 7. Process Creation & Status Harvesting
+## 8. Process Creation and Lifecycle Management
 
-- **`process_spawn_kernel(name, entry)`:** Creates an independent kernel thread running within the unified kernel address space.
-- **`SYSTEM_CMD_SPAWN_EX`:** Spawns an isolated userspace executable from an ELF binary or registered executable path with dedicated file descriptors (`stdin`, `stdout`, `stderr`) and working directory.
-- **`process_waitpid(caller_pid, target_pid, options, status_out)`:**
-  - Blocks the caller until the specified child changes state (exits).
-  - Supports `PROCESS_WAIT_WNOHANG` for non-blocking status polling.
-  - Reaps zombie children, freeing their remaining kernel stack and PCB descriptors.
+* `process_spawn_kernel(name, entry)`: Creates an independent kernel thread running within the unified kernel address space.
+* `process_spawn_user(path, argv, envp)`: Spawns an isolated userspace executable from an ELF64 binary with dedicated standard file descriptors (`stdin`, `stdout`, `stderr`) and working directory.
+* `process_waitpid(caller_pid, target_pid, options, status_out)`:
+  * Blocks the caller until the specified child process changes state.
+  * Supports `WNOHANG` for non-blocking status polling.
+  * Reaps zombie child processes, freeing their kernel stack, thread descriptors, and returning memory to the allocator.
+
