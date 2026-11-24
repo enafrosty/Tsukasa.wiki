@@ -1,93 +1,85 @@
 # Graphics and Project Vanilla Display Server
 
-Tsukasa features a decoupled client-server graphical display server named **Project Vanilla** (`vanilla/`), which supersedes monolithic in-kernel window rendering. The subsystem comprises a compositor daemon, a client protocol library (`libvanilla`), TrueType typography engines, and native GUI applications.
+**Project Vanilla** (`vanilla/`) is Tsukasa's pure-userspace client-server display server, window manager, service supervisor, UI toolkit suite, and desktop environment. Legacy kernel-side window rendering has been completely retired.
 
 ---
 
-## 1. Project Vanilla Architecture
-
-Project Vanilla separates graphical client applications from hardware framebuffer ownership.
+## 1. Architecture Overview
 
 ```text
-+-------------------------------------------------------------+
-|                Vanilla Client Applications                  |
-|   [terminal] [calc] [filemgr] [notepad] [settings] [taskmgr]|
-+-------------------------------------------------------------+
-                              |
-                              | libvanilla API (Unix Domain Sockets + SHM)
-                              v
-+-------------------------------------------------------------+
-|               vanilla_srv (Display Server Daemon)           |
-|                                                             |
-|  - Unix Socket Server (/tmp/vanilla.sock)                   |
-|  - Client Event Routing (Key, Mouse Move, Button, Resize)   |
-|  - Window Manager & Z-Stack (wm.c)                          |
-|  - Dirty Rectangle Tracking & Region Coalescing             |
-|  - Hardware Blitter & Compositor (blitter.c, compositor.c)  |
-|  - TrueType Typography (stb_truetype)                       |
-|  - Image / Wallpaper Decoder (stb_image & BMP)              |
-|  - Desktop Shell (Taskbar, Start Menu, Window Chrome)       |
-+-------------------------------------------------------------+
-                              |
-                              | /dev/fb0 & /dev/input/event0
-                              v
-+-------------------------------------------------------------+
-|              Kernel Framebuffer and Input Drivers           |
-+-------------------------------------------------------------+
++-----------------------------------------------------------------------+
+| Vanilla Client Applications & Shell                                   |
+|  [shell (statusbar/dock/launcher)]  [terminal] [filemgr] [notepad]    |
+|  [calc] [taskmgr] [settings] [devtools (microui)]                     |
++-----------------------------------------------------------------------+
+                          |
+                          | libvanilla / libvanilla-ui / libvanillalayout
+                          | (generated protocol over /tmp/vanilla.sock + SHM)
+                          v
++-----------------------------------------------------------------------+
+| /bin/vsrv (vanilla_srv Display Server)        | /bin/supervisord      |
+|  - Window Manager & Z-Order (wm.c)            |  /etc/services.conf:  |
+|  - Dirty-Rect Compositor (compositor.c)       |   - registryd         |
+|  - SSE2 Software Blitter (blitter.c)          |   - clipboardd        |
+|  - Rounded Chrome, Shadows & Themes           |   - notifyd           |
+|  - Cursor Engine & Drag-and-Drop              |   - shell             |
+|  - stb_truetype Fonts & stb_image/BMP Assets  |                       |
++-----------------------------------------------------------------------+
+                          |
+                          | /dev/fb0 (PAT WC mmap) & /dev/input/events
+                          v
++-----------------------------------------------------------------------+
+| Kernel Device Nodes (mechanism only)                                  |
++-----------------------------------------------------------------------+
 ```
 
 ---
 
-## 2. IPC Protocol and Shared Surfaces
+## 2. Display Server, Compositor & Protocol
 
-Communication between clients and the `vanilla_srv` daemon occurs over Unix domain stream sockets at `/tmp/vanilla.sock` (`protocol.h`):
-
-### Surface Allocation via Shared Memory
-1. The client sends a window creation request containing title, dimensions, and window flags.
-2. The server allocates a shared memory surface buffer or creates a backing SHM key.
-3. The client renders directly into its dedicated surface buffer using software drawing routines or `libvanilla` primitives.
-4. When drawing completes, the client sends a `VANILLA_MSG_DIRTY` packet specifying the updated bounding rectangle `(x, y, w, h)`.
-
-### Event Dispatch
-The server polls hardware mouse and keyboard events from `/dev/input/event0` (or host input in emulation mode), resolves the target window from the current focus and Z-order stack, and forwards input packets (`MOUSE_DOWN`, `MOUSE_UP`, `MOUSE_MOVE`, `KEY_DOWN`, `KEY_UP`, `FOCUS_IN`, `FOCUS_OUT`) to the appropriate client socket.
-
----
-
-## 3. Compositing Engine and Blitter
-
-The display server compositor (`server/compositor.c`, `server/blitter.c`) uses dirty-rectangle damage tracking to minimize video bus overhead:
-
-* Damage Tracking: When windows move, close, resize, or notify the server of surface edits, bounding boxes are merged into a pending damage list.
-* Bottom-to-Top Traversal: The compositor renders the background wallpaper, desktop icons, and active windows in Z-order.
-* Clipping Rectangles: Windows are clipped to their visible viewports so occluded window regions are skipped.
-* Alpha Blending: Supports 32-bit ARGB surfaces with hardware-efficient alpha blending for window shadows, taskbars, and translucent UI elements.
-* Cursor Rendering: The mouse cursor is rendered on top of the composited back buffer immediately before blitting to the physical framebuffer.
+* **UNIX Sockets + SHM Surfaces (`/tmp/vanilla.sock`):** Clients allocate shared-memory ARGB surface buffers (`SYS_SHM_*`), render into them using `libvanilla` / `libvanilla-ui`, and submit dirty rectangles (`VANILLA_MSG_DIRTY`) to `vanilla_srv`. Code-generated IPC definitions live in `vanilla/tools/gen_protocol.py`.
+* **PAT Write-Combined Output & SSE2 Blitter (`server/blitter.c`):** `vanilla_srv` maps `/dev/fb0` (`1280x800x32` default) with PAT Write-Combining (`MMU_FLAG_WC`) and uses SIMD/SSE2 blitting routines for copy and alpha composition.
+* **Window Management & Configure Lifecycle (`server/wm.c`, `server/compositor.c`):**
+  * Tracks dirty damage regions across Z-ordered windows, rounded corners, drop shadows, cursor shapes (`assets/cursors/*.argb`), and drag-and-drop sessions (`server/dnd.c`).
+  * Supports interactive drag, maximize/restore reflow (`ack_configure` + pending surface swap), focus tracking, hover forwarding, and DPI scaling.
+* **Typography, Icons & Themes:**
+  * `stb_truetype` (`v1.26`) rasterizes scalable UI fonts with baked glyph caching (`server/font.c`) and embedded fallback (`default_font.c`).
+  * `stb_image` (`v2.30`) + BMP loaders handle wallpapers (`/usr/share/vanilla/wallpaper.*`) and `.VCO` icon packs (`/usr/share/vanilla/icons/`).
+  * INI design-token themes live under `/etc/vanilla/themes/*.ini`, propagated dynamically via `MSG_THEME_CHANGED`.
 
 ---
 
-## 4. Typography and Assets
+## 3. Desktop Supervisor, Daemons & Shell
 
-Project Vanilla replaces fixed 8x8 bitmap fonts with vector typography and image decoding:
-* Vector Fonts: Embedded `stb_truetype` rasterizer with baked Roboto font glyphs (`Roboto-Medium.ttf`) for clean typography at multiple font sizes.
-* Embedded Fallback: A pre-compiled bitmap font (`default_font.c`) ensures typography remains available even without an initial font file loaded.
-* Asset Loading: Built-in `stb_image` and custom BMP decoders load window control icons (minimize, maximize, close) and wallpapers from `/assets/`.
-
----
-
-## 5. Built-in Vanilla Desktop Applications
-
-All primary graphical applications are standalone executables in `vanilla/apps/` built against `tsukasa-libc` and `libvanilla`:
-
-* `calc.elf`: Full-featured graphical calculator with numeric keypad and expression evaluation.
-* `filemgr.elf`: Visual directory browser with file list navigation across root, tmp, disk, proc, and sys.
-* `notepad.elf`: Multi-line text editor supporting file reading, text entry, and writing to disk.
-* `settings.elf`: Desktop configuration utility allowing runtime customization of themes, accent colors, and wallpaper paths.
-* `taskmgr.elf`: Interactive process and memory monitor showing CPU usage, task states, and allocation metrics.
-* `terminal.elf`: Graphical terminal emulator connecting to an interactive `tsh` shell session.
+Managed cleanly by `/bin/supervisord` reading `/etc/services.conf` (`vanilla/supervisor/`):
+* **`registryd`:** System/desktop key-value configuration and state store.
+* **`clipboardd`:** Cross-application copy/paste clipboard daemon.
+* **`notifyd`:** Desktop notification queue and presentation daemon.
+* **`shell` (`vanilla/shell-client/`):** Decoupled desktop shell running as a normal Vanilla client:
+  * **Statusbar:** Live CPU %, RAM footprint, uptime/clock, and active workspace/app state.
+  * **Dock & System Menu:** Application dock with active window indicators, minimize/restore/close controls, and system menu (including ACPI `poweroff`/`reboot`).
+  * **Quick Launcher (`Alt+Space`):** Instant keyboard-driven application launcher.
+  * **Context Menus:** Right-click action menus.
 
 ---
 
-## 6. Host Emulator Harness
+## 4. Client Toolkits & Desktop Applications
 
-To facilitate UI iteration, `vanilla/host_emulator/` provides a native compilation harness using SDL2 (`Makefile.host`). Running `make -C vanilla host-run` executes the complete Vanilla display server and desktop shell directly on Linux or Windows with full mouse and keyboard interaction.
+* **Client Libraries:**
+  * `libvanilla.a`: Connection lifecycle, SHM surfaces, input events, clipboard, DnD, notifications, icons, and unified evdev->ASCII keymaps.
+  * `libvanilla-ui.a`: Retained-mode UI widget tree, event routing, text fields, buttons, lists, layout integration (`libvanillalayout.a`).
+* **Bundled Applications (`vanilla/apps/` & `vanilla/devtools/`):**
+  * `terminal`: Graphical VT terminal emulator hosting interactive `tsh` sessions.
+  * `filemgr`: Directory browser across `/`, `/tmp`, `/disk`, `/mnt`, `/proc`, and `/sys`.
+  * `notepad`: Text editor with file loading, editing, and saving.
+  * `calc`: Expression calculator.
+  * `taskmgr`: Live process, thread state, CPU %, and memory monitor.
+  * `settings`: Theme, accent color, motion, and wallpaper configurator.
+  * `devtools`: Immediate-mode UI (`microui`) developer inspector and debug tool.
 
+---
+
+## 5. SDL2 Host Emulator & Verification
+
+* **Host Emulator (`vanilla/host_emulator/`):** Run `cd vanilla && make host-run` to execute `vanilla_srv`, `shell`, and client apps natively on Linux/WSL2/Windows via SDL2 without booting QEMU.
+* **Automated Testing:** 8 host-native unit test suites run under `make check`, and `make visual-test` (`scripts/test/visual-test.py`) boots QEMU headlessly and validates window dragging, launcher, maximize/restore SHM reflow, calculator math, notepad input, and zero black-trail/crash regressions via QMP.

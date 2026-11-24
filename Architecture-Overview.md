@@ -1,153 +1,123 @@
 # Architecture Overview
 
-Tsukasa is designed as a modular monolithic kernel with structured abstraction boundaries between the architecture-specific hardware layers, core kernel primitives, virtual filesystem, graphical display server, and userspace applications.
+Tsukasa is a monolithic `x86_64` kernel paired with a modular userspace runtime, UNIX coreutils, disk management utilities, and the client-server **Project Vanilla** display environment.
 
 ---
 
 ## System Architecture Diagram
 
 ```text
-+-------------------------------------------------------------------------+
-|                          Userspace Applications                         |
-|   Vanilla Desktop: [terminal] [calc] [filemgr] [notepad] [settings]     |
-|   Coreutils:       [ls] [cat] [grep] [ps] [kill] [tsh shell] ...        |
-|   Ports:           [Doom] [Lua 5.4] [TCC]                               |
-+-------------------------------------------------------------------------+
-                                    |
-                                    | Standard C Library (tsukasa-libc)
-                                    v
-+-------------------------------------------------------------------------+
-|                         Tsukasa Syscall Gateway                         |
-|   POSIX Syscall Table (sys_read, sys_write, sys_open, sys_socket, etc.) |
-|   Legacy Multiplexers (SYS_GUI, SYS_FS, SYS_SYSTEM, SYS_SHM_*)          |
-+-------------------------------------------------------------------------+
-                                    |
-  +---------------------------------+---------------------------------+
-  |                                 |                                 |
-  v                                 v                                 v
-+-----------------------+ +-----------------------+ +-----------------------+
-|   Process & Sched     | |  Virtual File System  | |  Vanilla Display Srv  |
-|  - Preemptive Sched   | |  - VFS Router & FD    | |  - Client-Server IPC  |
-|  - Process/Thread PCB | |  - FAT12 (initrd)     | |  - Compositing Engine |
-|  - Futex Mutexes      | |  - FAT32 & DevFS      | |  - Window Manager     |
-|  - Signals & SHM IPC  | |  - MemFS, Procfs, Sys | |  - TTF Vector Fonts   |
-+-----------------------+ +-----------------------+ +-----------------------+
-                                    |
-  +---------------------------------+---------------------------------+
-  |                                 |                                 |
-  v                                 v                                 v
-+-----------------------+ +-----------------------+ +-----------------------+
-|   Memory Management   | |   Hardware Drivers    | |   Networking Stack    |
-|  - Physical PMM       | |  - ACPI & I/O APIC    | |  - Intel E1000 Driver |
-|  - 4-Level VMM (x64)  | |  - PIT 8254 & RTC     | |  - VirtIO Net Driver  |
-|  - TLSF Heap & SLAB   | |  - PS/2 Keyboard/Mouse| |  - lwIP TCP/IP Stack   |
-|  - HHDM Translation   | |  - ATA IDE Blockdev   | |  - Sockets, DHCP, DNS |
-+-----------------------+ +-----------------------+ +-----------------------+
-                                    |
-                                    v
-+-------------------------------------------------------------------------+
-|                  Hardware Layer / Emulated Platform                     |
-|           x86_64 Long Mode (Limine)  /  i386 Protected Mode (GRUB)      |
-+-------------------------------------------------------------------------+
++-----------------------------------------------------------------------------+
+|                            Userspace Applications                           |
+|  Vanilla Desktop: [shell] [terminal] [filemgr] [notepad] [calc] [taskmgr]   |
+|                   [settings] [devtools] [supervisord] [registryd/clip/notif]|
+|  Coreutils/Tools: [ls] [cat] [grep] [ps] [tsh] [fdisk] [mkfs.*] [installer] |
+|  Ports:           [doom] [lua/luac 5.4.7] [tcc]                             |
++-----------------------------------------------------------------------------+
+                                      |
+                                      | tsukasa-libc (x86_64 SYSCALL/SYSRET)
+                                      v
++-----------------------------------------------------------------------------+
+|                           Tsukasa Syscall Gateway                           |
+|  Flat POSIX Syscall Table (syscall/syscall_table.c) + Domain Dispatch       |
+|  Mandatory vmm_validate_user_ptr(), interruptible sti dispatch              |
++-----------------------------------------------------------------------------+
+           |                          |                          |
+           v                          v                          v
++--------------------+    +------------------------+    +---------------------+
+| Process & Sched    |    | VFS & Page Cache       |    | IPC & Networking    |
+| - 256-band Sched   |    | - Locked VFS + dcache  |    | - AF_UNIX Sockets   |
+| - int 0x40 Yield   |    | - Bounded LRU Cache    |    | - Shared Mem (SHM)  |
+| - Wait/Work Queues |    | - tmpfs, ext4, FAT32   |    | - VFS Pipes & TTY   |
+| - Signals & Futex  |    | - DevFS, ProcFS, SysFS |    | - lwIP 2.x Stack    |
++--------------------+    +------------------------+    +---------------------+
+           |                          |                          |
+           +--------------------------+--------------------------+
+                                      v
++-----------------------------------------------------------------------------+
+|                      Memory & Hardware Drivers (x86_64)                     |
+|  PMM Bitmap | 4-Level VMM + HHDM + PAT WC | TLSF Heap + SLAB | GPT + MBR    |
+|  ACPI (MADT/FADT/MCFG) | Multi-IOAPIC/LAPIC/PIC | PCIe ECAM + MSI/MSI-X     |
+|  AHCI SATA | VirtIO-blk | NVMe | ATA PIO | E1000 | VirtIO-net | PS/2 | COM  |
++-----------------------------------------------------------------------------+
+                                      |
+                                      v
++-----------------------------------------------------------------------------+
+|                    Bootloader: Limine v8 (BIOS & UEFI)                      |
+|               Loads tsukasa_x64.elf + initrd.tar.lz4 in Long Mode           |
++-----------------------------------------------------------------------------+
 ```
 
 ---
 
-## Dual-Architecture Philosophy
+## Single `x86_64` Target
 
-Tsukasa implements a dual-architecture build and execution model:
-
-### 1. `x86_64` (Modern Foundation Path : Primary)
-* Bootloader: Limine Bootloader (Protocol v8).
-* Executable Format: ELF64 (`tsukasa_x64.elf`).
-* CPU Mode: 64-bit Long Mode with 4-level paging (PML4).
-* Memory Model: Higher-Half Direct Map (HHDM) where physical memory is mapped into higher-half virtual addresses.
-* Features Active: Preemptive scheduling, multi-threading, futexes, Unix sockets, VFS with ATA FAT32 and DevFS, lwIP networking, Project Vanilla display server, standalone coreutils, and ported software.
-
-### 2. `i386` (Legacy Protected Mode Path : Secondary)
-* Bootloader: GNU GRUB via Multiboot v1.
-* Executable Format: Flat 32-bit ELF (`tsukasa.bin`).
-* CPU Mode: 32-bit Protected Mode.
-* Paging: 2-level 32-bit page tables.
-* Features Active: PMM, TLSF heap, GDT/IDT/TSS, basic framebuffer drawing, legacy task switcher, FAT12 initrd.
+Tsukasa targets **`x86_64` Long Mode** exclusively (`tsukasa_x64.elf` booted via Limine v8 on Legacy BIOS or UEFI). The legacy 32-bit i386/GRUB Multiboot target was retired so paging, ABI boundaries, SMP bringup, and compiler hardening remain unified.
 
 ---
 
-## Kernel Initialization Sequence (`x86_64`)
-
-When Limine loads `tsukasa_x64.elf`, execution proceeds through a deterministic boot sequence in `arch/x86_64/kernel_main.c`:
+## Kernel Initialization Sequence (`arch/x86_64/kernel_main.c`)
 
 ```text
-   1. serial_init()
-      Early COM1 serial port initialization (115200 8N1) for diagnostic output.
+   1. serial_init() + k_log_init()
+      Early COM1 diagnostic UART (0x3F8, 115200 8N1) and cmdline log filter.
           |
-   2. vmm_x64_init(boot_info->hhdm_offset)
+   2. vmm_x64_init(hhdm_offset)
       Registers the Limine Higher-Half Direct Map (HHDM) base address.
           |
    3. pmm_init(boot_info)
-      Parses the Limine memory map, marks usable RAM, reserves low memory and kernel image.
+      Parses Limine memory map, creates 4 KiB frame bitmap, protects kernel/modules.
           |
-   4. heap_init() & slab_init()
-      Initializes the Two-Level Segregated Fit (TLSF) heap allocator and SLAB object caches.
+   4. heap_init()
+      Initializes TLSF dynamic heap and SLAB object caches.
           |
-   5. gdt_init_x64(), idt_init_x64(), syscall_init_x64()
-      Installs 64-bit GDT, TSS, IDT, and sets up MSRs for the SYSCALL/SYSRET instructions.
+   5. gdt_init_x64(), idt_init_x64(), [gdbstub_init()], lapic_init(), smp_init()
+      Installs 64-bit GDT, per-CPU TSS (RSP0 + IST1), 256-vector IDT, LAPIC, and APs.
           |
-   6. acpi_init() & ioapic_init()
-      Parses MADT/FADT tables, configures I/O APIC routing, and fallbacks to 8259 PIC.
+   6. acpi_init(boot_info)
+      Parses RSDP, RSDT/XSDT, MADT, FADT (PM1a _S5_ shutdown), and MCFG.
           |
-   7. fb_init(boot_info)
-      Maps 32-bit linear framebuffer and initializes video device nodes.
+   7. fb_init(boot_info) + vmm_map_wc_region()
+      Maps the 32bpp linear framebuffer with PAT Write-Combining (MMU_FLAG_WC).
           |
-   8. rtc_init(), pit_init(100), pci_init()
-      Initializes RTC clock, sets PIT timer tick to 100 Hz, and scans PCI buses.
+   8. rtc_init(), pic_init(), ioapic_init(), pit_init(100), pci_init(), network_init()
+      Configures RTC, multi-IOAPIC routing + PIC mask, 100 Hz timer, PCIe ECAM, NICs.
           |
-   9. blockdev_init() & diskmgr_init()
-      Initializes block device subsystem and probes ATA drives and partition tables.
+   9. vfs_init(boot_info)
+      Initializes LRU page cache, dcache, flock, synthetic filesystems, probes
+      AHCI/VirtIO-blk/NVMe (+ ATA fallback) + GPT/MBR, and mounts either:
+        - Persistent ext4 root (root=/dev/* or PARTUUID=*) + FAT32 ESP at /boot
+        - Or live tmpfs unpacked from initrd.tar.lz4 + BootFS at /boot
+      Plus /tmp, /var/run, /dev, /proc, /sys, /mnt/*, and /disk (if detected).
           |
-  10. network_init()
-      Probes for supported network cards (Intel E1000, VirtIO Net) on PCI buses.
+  10. ps2mouse_init(), process_init(), tty_init(), user_apps_register_all()
+      Starts /dev/input/events producer, scheduler state, TTYs, and built-in fallbacks.
           |
-  11. vfs_init(boot_info)
-      Mounts root `/` (FAT12 initrd), `/tmp` (MemFS), `/dev` (DevFS), `/proc`, and `/sys`.
-          |
-  12. process_init(), futex_init(), tty_init()
-      Initializes process control structures, futex hash queues, and virtual terminals.
-          |
-  13. Spawn Initial Processes
-      - Project Vanilla Display Server (`/VSRV.ELF` or built-in desktop daemon)
-      - Network Bootstrap Process (lwIP initialization & DHCP lease)
-      - Interactive Shell Init (`/TSH.ELF`)
-          |
-  14. sti && process_start_scheduler()
-      Enables hardware interrupts and transfers control to the preemptive scheduler.
+  11. Spawn /bin/init (PID 1) [or /bin/TESTDRV.ELF] + net-bootstrap
+      Runs optional opt/org.tsukasa.selftest=1 checks, enables IF, starts scheduler.
 ```
 
 ---
 
 ## Virtual Address Space Layout (`x86_64`)
 
-Tsukasa uses standard x86_64 canonical higher-half address partitioning:
-
 | Virtual Address Range | Description | Permissions |
 | :--- | :--- | :--- |
-| `0x0000_0000_0000_0000` to `0x0000_7FFF_FFFF_FFFF` | Userspace Range (Code, Data, Heap, Stack, SHM) | User / Supervisor (R/W/X) |
-| `0x0000_0000_0040_0000` | Default Userspace Program Entry / Load Base | User (R-X) |
-| `0x0000_7FFF_F000_0000` | Userspace Stack Top (8 MiB default) | User (RW-) |
-| `0xFFFF_8000_0000_0000` to `0xFFFF_8FFF_FFFF_FFFF` | Higher-Half Direct Map (HHDM) (Physical RAM offset) | Supervisor (RW-) |
-| `0xFFFF_FFFF_8000_0000` to `0xFFFF_FFFF_8FFF_FFFF` | Kernel Code & Static Data (`.text`, `.rodata`, `.data`, `.bss`) | Supervisor (R-X / RW-) |
+| `0x0000_0000_0040_0000`+ | Default Userspace ELF load base, data, heap, `mmap`/SHM | User (R/W/X per section) |
+| `0x0000_7FFF_F000_0000` | Default Userspace Stack Top (`8 MiB`) | User (RW-) |
+| `0xFFFF_8000_0000_0000`+ | Higher-Half Direct Map (HHDM) of Physical RAM | Supervisor (RW-) |
+| `0xFFFF_FFFF_8000_0000`+ | Kernel `.text`, `.rodata`, `.data`, `.bss` | Supervisor (R-X / RW-) |
 | `0xFFFF_FFFF_9000_0000`+ | Kernel Heap & Dynamic Memory Pools (TLSF) | Supervisor (RW-) |
-| `0xFFFF_FFFF_F000_0000`+ | MMIO Regions (Framebuffer, LAPIC, E1000 BARs) | Supervisor (Device RW-) |
-
+| `0xFFFF_FFFF_F000_0000`+ | MMIO & PAT Write-Combining Framebuffer Mappings | Supervisor (Device / WC) |
 
 ---
 
 ## Core Subsystem Summary
 
-1. **Kernel Core & CPU:** Descriptor setup (GDT/IDT/TSS), interrupt routing (PIC & LAPIC), timer handling (PIT 8254 & RTC), and SMP structures.
-2. **Memory Subsystem:** PMM bitmap allocator tracking physical pages, 4-level x64 paging with fine-grained access control, and TLSF dynamic heap allocator.
-3. **Process & Scheduler:** PCB/TCB data structures, 256-level priority queue, round-robin time slicing, assembly context switcher, and signal subsystem.
-4. **VFS & Storage:** Unified file descriptor layer supporting POSIX operations, FAT12 ramdisk root, FAT32 hard drives, in-memory MemFS, and pseudo-filesystems (`/proc`, `/sys`).
-5. **Graphics & Window Manager:** Framebuffer graphics driver, blitter, anti-aliased font renderer, damage-rect compositor, Z-order window manager, Tsukasa Desktop Shell, and Alt+Space quick launcher.
-6. **Network Stack:** PCI NIC drivers (Intel E1000 & VirtIO Net), lwIP TCP/IP stack port, DHCP auto-configuration, DNS lookup, and socket APIs.
-7. **Userspace Runtime:** Custom freestanding C standard library, `libui` widget toolkit, shell, and built-in application suite.
+1. **Kernel Core & CPU:** GDT/IDT/TSS (`IST1` stacks), Ring-3 fault isolation, ACPI/MADT/FADT/MCFG, multi-I/O APIC + dynamic IRQ allocator (`0x50..0xEF`), PCIe ECAM + MSI/MSI-X, LAPIC/PIT/RTC timers, and SMP bringup.
+2. **Memory & Cache:** Bitmap PMM, 4-level `x86_64` paging with PAT Write-Combining, `vmm_validate_user_ptr()`, TLSF heap, SLAB object cache, and unified bounded LRU page cache (`mm/pagecache.c`).
+3. **Process & Scheduler:** PCB with 256 FDs, 256-band preemptive scheduler, `int 0x40` yield, assembly context swap, futexes, wait/work queues, and POSIX signals.
+4. **VFS & Storage:** Thread-safe VFS, dentry cache, symlinks, `flock`, AHCI/VirtIO-blk/NVMe + ATA fallback, CRC32 GPT + MBR, `initrd.tar.lz4` + multi-instance `tmpfs`, journaled `ext4` (`lwext4`), `FAT32`, and `DevFS`/`ProcFS`/`SysFS`/`BootFS`.
+5. **Project Vanilla:** Userspace `vanilla_srv` compositor (`/tmp/vanilla.sock` + SHM + PAT WC `/dev/fb0`), SSE2 blitter, `supervisord`, desktop daemons, `shell` client, `libvanilla`/`libvanilla-ui`, and desktop apps.
+6. **Networking:** Intel E1000 and VirtIO-net drivers integrated with lwIP 2.x (DHCP, DNS, ICMP, TCP, UDP).
+7. **Userspace Runtime:** `tsukasa-libc` (`libc.a`, `libm.a`, `crt0.o`), 27 `tsukasa-coreutils` + `tsh`, `tsukasa-disktools`, and `tsukasa-ports`.

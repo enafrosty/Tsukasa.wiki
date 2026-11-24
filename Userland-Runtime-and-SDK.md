@@ -1,107 +1,52 @@
 # Userland Runtime, Utilities, and Software Ecosystem
 
-Tsukasa provides a freestanding userspace environment that includes a standard C library implementation (`tsukasa-libc`), an application runtime linker script and CRT startup, a suite of standalone POSIX command-line utilities (`tsukasa-coreutils`), storage management tools (`tsukasa-disktools`), and an ecosystem of ported third-party software (`tsukasa-ports`).
+Tsukasa builds a self-contained userspace on top of `tsukasa-libc`, packaged inside `initrd.tar.lz4` (and installed onto persistent `ext4` disks by `/bin/installer`). Binaries live in `/bin/` with both lowercase POSIX names and uppercase 8.3 aliases where helpful.
 
 ---
 
 ## 1. Standalone C Standard Library (`tsukasa-libc`)
 
-The standard C library in Tsukasa is located in `tsukasa-libc/` and compiles into static archives (`libc.a` and `libm.a`):
-
-### Formatted I/O and Streams (`<stdio.h>`)
-* `printf(const char *fmt, ...)`, `snprintf()`, `sprintf()`, `vsnprintf()`
-* `sscanf(const char *str, const char *fmt, ...)`
-* `puts(const char *s)`, `putchar(int c)`, `getchar(void)`
-* `fopen(const char *path, const char *mode)`, `fread()`, `fwrite()`, `fclose()`, `fseek()`, `ftell()`
-
-### Memory Allocation and Process Utilities (`<stdlib.h>`)
-* Dynamic heap allocator: `malloc(size_t size)`, `free(void *ptr)`, `calloc()`, `realloc()`
-* Number parsing: `strtol()`, `strtod()`, `atoi()`
-* System control: `exit(int status)`, `abort()`, `abs()`, `rand()`
-
-### String Operations (`<string.h>`)
-* `strlen()`, `strcpy()`, `strncpy()`, `strcat()`, `strncat()`, `strcmp()`, `strncmp()`
-* `strchr()`, `strrchr()`, `strstr()`, `strdup()`, `strtok()`
-* `memcpy()`, `memset()`, `memmove()`, `memcmp()`
-
-### Floating-Point Math (`<math.h>`, `libm.a`)
-* Full freestanding IEEE 754 math implementations: `sin()`, `cos()`, `tan()`, `asin()`, `acos()`, `atan()`, `atan2()`
-* `sqrt()`, `pow()`, `exp()`, `log()`, `floor()`, `ceil()`, `fabs()`
-
-### System Calls and POSIX Bindings
-* `<unistd.h>`: `read()`, `write()`, `close()`, `lseek()`, `dup()`, `dup2()`, `pipe()`, `sleep()`, `usleep()`, `getcwd()`, `chdir()`
-* `<fcntl.h>`: `open()`, `creat()`, `fcntl()`
-* `<sys/socket.h>`: `socket()`, `bind()`, `connect()`, `listen()`, `accept()`, `send()`, `recv()`, `poll()`
-* `<sys/mman.h>`: `mmap()`, `munmap()`
-* `<sys/wait.h>`: `wait()`, `waitpid()`
-
-### Application Runtime Startup (`crt0.o`)
-User applications link against `tsukasa-libc/crt/crt0.o`. The startup routine sets up the stack frame, extracts `argc`, `argv`, and `envp` passed by the kernel exec routine, calls `main()`, and invokes `exit()` with the returned status code.
+Located in `tsukasa-libc/`, compiling to `crt/crt0.o`, `lib/libc.a`, `lib/libm.a`, and linker script `tsukasa_app.ld`:
+* **Headers Implemented:** `<stdio.h>`, `<stdlib.h>`, `<string.h>`, `<math.h>`, `<ctype.h>`, `<errno.h>`, `<stdint.h>`, `<stdbool.h>`, `<unistd.h>`, `<fcntl.h>`, `<dirent.h>`, `<time.h>`, `<signal.h>`, `<sys/stat.h>`, `<sys/socket.h>`, `<sys/mman.h>`, `<sys/wait.h>`, `<sys/mount.h>`, `<sys/file.h>`, `<sys/syscall.h>`.
+* **Recent Hardening:**
+  * Accurate IEEE 754 `libm.a` implementations (`frexp`, `ldexp`, trig, `pow`, `sqrt`, `log`, `exp`) with non-recursive bit manipulation.
+  * Full floating-point `%f`, `%e`, and `%g` formatting in `printf`/`snprintf`.
+  * Standard `exit()` sequence flushing open `FILE *` stdio buffers and invoking registered `atexit()` handlers.
+  * O(N log N) `qsort()`.
+* **Startup (`crt0.o`):** Validates stack alignment, sets up `argc`, `argv`, `envp`, calls `main()`, and exits cleanly via `exit()`.
+* **Guest Verification Binaries:** `test_crt0.elf`, `test_syscalls.elf`, `test_libc.elf`, `test_math.elf`, `test_stdio.elf` run headlessly inside QEMU under `make check`.
 
 ---
 
 ## 2. Tsukasa Coreutils (`tsukasa-coreutils`)
 
-Tsukasa provides a suite of standalone POSIX command-line utilities located in `tsukasa-coreutils/src/`:
-
-### File Inspection and Manipulation
-* `ls`: Lists directory contents with permissions, size, and type indicators.
-* `cat`: Concatenates files and streams them to standard output.
-* `head`: Displays the first N lines of a file.
-* `tail`: Displays the last N lines of a file.
-* `wc`: Counts lines, words, and byte counts.
-* `cp`: Copies files and directories across filesystems.
-* `mv`: Moves or renames files.
-* `rm`: Unlinks files.
-* `mkdir`: Creates new directories.
-* `touch`: Updates file timestamps or creates empty files.
-
-### Text Processing
-* `grep`: Searches regular text patterns across files or piped streams.
-* `cut`: Extracts selected fields or byte columns from text lines.
-* `sort`: Sorts lines of text alphabetically or numerically.
-* `uniq`: Filters out repeated adjacent lines.
-
-### System and Process Management
-* `ps`: Displays the current process table with PID, parent PID, state, and priority.
-* `kill`: Sends signals (`SIGTERM`, `SIGKILL`, `SIGINT`) to target processes.
-* `free`: Reports physical memory, used frames, and heap allocation metrics.
-* `date`: Prints current UTC date and time from the RTC clock.
-* `uname`: Prints kernel version, architecture, and system identity.
-* `sysfetch`: Displays system hardware specifications, memory statistics, and an ASCII logo.
-* `poweroff`: Shuts down the machine via ACPI.
-* `reboot`: Restarts the system via the keyboard controller or ACPI reset.
-
-### Tsukasa Interactive Shell (`tsh`)
-The system shell provides:
-* Interactive command line prompt with editable line history.
-* Command execution with argument parsing.
-* Pipe redirection (`cmd1 | cmd2`).
-* File input and output redirection (`cmd > file`, `cmd < file`, `cmd >> file`).
-* Built-in commands: `cd`, `pwd`, `help`, `history`, `exit`.
+27 standalone POSIX utilities in `tsukasa-coreutils/src/` compiled against `tsukasa-libc`:
+* **Files & Directories:** `ls`, `cat`, `head`, `tail`, `wc`, `cp`, `mv`, `rm`, `mkdir`, `touch`.
+* **Text Processing:** `grep`, `cut`, `sort`, `uniq`.
+* **System & Process Control:** `ps`, `kill`, `free`, `date`, `uname`, `sysfetch`, `poweroff` (syncs VFS + ACPI `_S5_`), `reboot` (syncs VFS + hardware reset).
+* **Networking:** `net`, `ping`, `fetch`, `telnet`.
+* **Interactive Shell (`tsh`):** Command history, `cd`/`pwd`/`help`/`history`/`exit`, pipelines (`|`), and I/O redirection (`>`, `>>`, `<`).
 
 ---
 
-## 3. Storage and Disk Management (`tsukasa-disktools`)
+## 3. Storage & Installer Utilities (`tsukasa-disktools`)
 
-Storage partition and filesystem management tools are located in `tsukasa-disktools/`:
-* `fdisk`: Inspects, creates, and modifies MBR and GPT partition tables on raw block devices (`/dev/ata0`).
-* `mkfs.fat32`: Formats target disk partitions with the FAT32 filesystem.
-* `mkfs.ext2`: Formats target disk partitions with the Second Extended Filesystem (ext2).
-* `installer`: Automated system installation tool that partitions a raw target disk, creates boot records, installs Limine stages, and copies kernel and root files.
+Located in `tsukasa-disktools/`:
+* **`fdisk`:** Inspects, creates, and edits GPT and MBR partition tables on `/dev/sda`, `/dev/vda`, `/dev/nvme0n1`, or `/dev/hda`, issuing `BLKRRPART` kernel rescans.
+* **`mkfs.ext4`:** Formats partitions as journaled `ext4`.
+* **`mkfs.ext2`:** Formats `ext2` partitions with standard superblock/block-group layout.
+* **`mkfs.fat32`:** Formats FAT32 partitions (including UEFI ESP partitions).
+* **`installer` (`/bin/installer`, `/bin/install`):** Unified BIOS+UEFI GPT/`ext4` installer that partitions a target disk (`1 MiB` BIOS Boot + `64 MiB` FAT32 ESP + `ext4` root), writes Limine BIOS MBR/`limine-bios.sys` + UEFI `BOOTX64.EFI`, copies OS files and assets, and generates `limine.conf` pointing to `root=PARTUUID=<uuid>`.
 
 ---
 
-## 4. Ported Software (`tsukasa-ports`)
+## 4. Third-Party Software Ports (`tsukasa-ports`)
 
-Tsukasa includes ports of real-world software packages built against `tsukasa-libc`:
+* **Doom (`ports/doom/`, `/bin/doom`):** `doomgeneric` port using `/dev/fb0` and `/dev/input/events`, loading `/usr/share/doom/doom1.wad`.
+* **Lua 5.4.7 (`ports/lua/`, `/bin/lua`, `/bin/luac`):** Interactive Lua interpreter and bytecode compiler.
+* **Tiny C Compiler (`ports/tcc/`, `/bin/tcc`):** Self-hosting x86_64 C compiler infrastructure with `/usr/include` and `/usr/lib` staged in the root image.
 
-### Doom (`ports/doom/`)
-Native port of Doom using `doomgeneric`. The port renders to Tsukasa's framebuffer via memory-mapped video devices and samples keyboard events through the POSIX input layer. Game assets are loaded from `doom1.wad`.
+---
 
-### Lua 5.4.7 (`ports/lua/`)
-The standard Lua scripting language runtime and compiler (`lua` and `luac`) compiled for Tsukasa. Provides a standalone interactive Lua REPL and full scripting capabilities.
-
-### Tiny C Compiler (`ports/tcc/`)
-Infrastructure for compiling C programs directly on Tsukasa using TCC.
-
+## 5. Planned Runtime & Ecosystem Evolution
+See the [Development Roadmap](Roadmap): a hosted `x86_64-tsukasa` C/C++ cross-toolchain, dynamic linker (`/usr/lib/ld.so`) + shared `libc.so`, expanded POSIX `tsh` scripting, iterative/regex `tsukasa-coreutils`, and a signed `tpkg` package manager.

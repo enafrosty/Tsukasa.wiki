@@ -1,101 +1,88 @@
 # System Call ABI Reference
 
-Tsukasa supports two complementary system call interfaces on x86_64: a flat POSIX-numbered dispatch table (`syscall/syscall_table.c`) designed for standard C runtimes, and a domain-multiplexed interface (`syscall/syscall.c`) for kernel-level subsystem management.
+Tsukasa provides an `x86_64` flat POSIX-numbered system call table (`syscall/syscall_table.c`, mirrored in `tsukasa-libc/include/sys/syscall.h`) alongside legacy domain multiplexers (`syscall/syscall.c`).
 
 ---
 
-## Invocation and Register Calling Convention
+## Invocation and Register Convention
 
-On x86_64, system calls are invoked via the CPU instruction:
+Userland invokes syscalls via the `SYSCALL` instruction (with MSRs `STAR`, `LSTAR`, `SFMASK` targeting `arch/x86_64/cpu/syscall_entry.asm`):
 
-```nasm
-syscall
-```
-
-The kernel configures MSR registers (`STAR`, `LSTAR`, `SFMASK`) during CPU bringup to point directly to `arch/x86_64/cpu/syscall_entry.asm`.
-
-### Register Assignment (x86_64 System V Calling Convention)
 | Register | Purpose |
 | :--- | :--- |
-| `RAX` | System Call Number (or Top-Level Domain Number) |
-| `RDI` | First Parameter (or Sub-Command ID) |
-| `RSI` | Second Parameter |
-| `RDX` | Third Parameter |
-| `R10` | Fourth Parameter (replaces `RCX`, which is overwritten by `syscall`) |
-| `R8` | Fifth Parameter |
-| `R9` | Sixth Parameter |
-| `RAX` (Output) | Return Value (non-negative on success, negative error code on failure) |
+| `RAX` | Syscall number (input) / Return value (output: `>= 0` success, `-errno` error) |
+| `RDI` | Argument 1 |
+| `RSI` | Argument 2 |
+| `RDX` | Argument 3 |
+| `R10` | Argument 4 (replaces `RCX`, clobbered by `SYSCALL`) |
+| `R8` | Argument 5 |
+| `R9` | Argument 6 |
+
+### Kernel Boundary Discipline
+* **Pointer Validation:** Every Ring-3 buffer or string pointer is validated with `vmm_validate_user_ptr()` (including safe handling of `len == 0` checks) before dereference; invalid pointers immediately return `-EFAULT`.
+* **Interruptible Syscalls:** After `swapgs` and per-CPU `%gs` scratch preservation, syscall dispatch runs with `IF=1` (`sti`) so blocking I/O, sleep, and wait paths remain preemptible without losing PIT or storage interrupts.
 
 ---
 
-## 1. Flat POSIX System Call Table
+## 1. Flat POSIX Syscall Table (`syscall/syscall_table.c`)
 
-The flat POSIX table (`syscall/syscall_table.c`) maps Linux-compatible x86_64 system call numbers directly to kernel handlers, allowing standard code structures in `tsukasa-libc`:
+### File & I/O Operations
+| Number | Name | Description |
+| :--- | :--- | :--- |
+| `0` | `sys_read` | Read from file descriptor |
+| `1` | `sys_write` | Write to file descriptor |
+| `2` | `sys_open` | Open or create file (`O_CREAT`, `O_TRUNC`, `O_APPEND`, `O_NOFOLLOW`, `O_DIRECTORY`, ...) |
+| `3` | `sys_close` | Close file descriptor |
+| `4` / `5` / `6` | `sys_stat` / `sys_fstat` / `sys_lstat` | Retrieve metadata (by path, FD, or without following final symlink) |
+| `7` | `sys_poll` | Poll file descriptors for readiness |
+| `8` | `sys_lseek` | Reposition file offset |
+| `16` | `sys_ioctl` | Device I/O control (`FBIOGET_*`, `BLKGETSIZE64`, `BLKSSZGET`, `BLKRRPART`, ...) |
+| `21` | `sys_access` | Check file accessibility (`F_OK`/`R_OK`/`W_OK`/`X_OK`) |
+| `22` | `sys_pipe` | Create unidirectional pipe |
+| `23` | `sys_select` | Synchronous I/O multiplexing |
+| `32` / `33` | `sys_dup` / `sys_dup2` | Duplicate file descriptors |
+| `72` | `sys_fcntl` | File descriptor flags & duplication controls |
+| `73` | `sys_flock` | Per-inode advisory file locking (`LOCK_SH`, `LOCK_EX`, `LOCK_UN`, `LOCK_NB`) |
+| `74` / `162` | `sys_fsync` / `sys_sync` | Flush dirty page cache & filesystem metadata to block storage |
+| `76` / `77` | `sys_truncate` / `sys_ftruncate` | Truncate or extend file length |
+| `79` / `80` | `sys_getcwd` / `sys_chdir` | Get or change working directory |
+| `82` | `sys_rename` | Rename or move file/directory |
+| `83` / `84` | `sys_mkdir` / `sys_rmdir` | Create or remove directory |
+| `87` | `sys_unlink` | Remove file or symlink |
+| `88` / `89` | `sys_symlink` / `sys_readlink` | Create or read symbolic link target |
+| `90` / `91` | `sys_chmod` / `sys_fchmod` | Update file mode bits |
+| `92` / `93` | `sys_chown` / `sys_fchown` | Update owner UID/GID |
+| `95` | `sys_umask` | Set/query process creation mask |
+| `165` / `166` | `sys_mount` / `sys_umount2` | Mount or unmount filesystems |
+| `217` | `sys_getdents64` | Read structured directory entries |
+| `232` / `233` / `291` | `sys_epoll_wait` / `sys_epoll_ctl` / `sys_epoll_create1` | Epoll readiness endpoints |
 
-| Syscall Number | Syscall Name | Parameter Signature | Description |
-| :--- | :--- | :--- | :--- |
-| `0` | `sys_read` | `(int fd, void *buf, size_t count)` | Reads data from file descriptor |
-| `1` | `sys_write` | `(int fd, const void *buf, size_t count)` | Writes data to file descriptor |
-| `2` | `sys_open` | `(const char *path, int flags, int mode)` | Opens or creates a file |
-| `3` | `sys_close` | `(int fd)` | Closes an open file descriptor |
-| `4` | `sys_stat` | `(const char *path, struct stat *buf)` | Retrieves file metadata by path |
-| `5` | `sys_fstat` | `(int fd, struct stat *buf)` | Retrieves file metadata by descriptor |
-| `7` | `sys_poll` | `(struct pollfd *fds, nfds_t nfds, int timeout)` | Polls multiple descriptors for events |
-| `8` | `sys_lseek` | `(int fd, off_t offset, int whence)` | Repositions file offset |
-| `9` | `sys_mmap` | `(void *addr, size_t len, int prot, int flags, int fd, off_t off)` | Maps virtual memory |
-| `11` | `sys_munmap` | `(void *addr, size_t len)` | Unmaps virtual memory |
-| `16` | `sys_ioctl` | `(int fd, unsigned long req, void *arg)` | Device-specific I/O control |
-| `22` | `sys_pipe` | `(int pipefd[2])` | Creates unidirectional pipe |
-| `24` | `sys_yield` | `(void)` | Yields remaining timeslice |
-| `32` | `sys_dup` | `(int oldfd)` | Duplicates file descriptor |
-| `33` | `sys_dup2` | `(int oldfd, int newfd)` | Duplicates descriptor to target number |
-| `41` | `sys_socket` | `(int domain, int type, int protocol)` | Allocates network or Unix socket |
-| `42` | `sys_connect` | `(int fd, const struct sockaddr *addr, socklen_t len)` | Initiates connection |
-| `43` | `sys_accept` | `(int fd, struct sockaddr *addr, socklen_t *len)` | Accepts incoming connection |
-| `44` | `sys_sendto` | `(int fd, const void *buf, size_t len, int flags, ...)` | Sends socket datagram or stream |
-| `45` | `sys_recvfrom`| `(int fd, void *buf, size_t len, int flags, ...)` | Receives socket data |
-| `49` | `sys_bind` | `(int fd, const struct sockaddr *addr, socklen_t len)` | Binds socket to address |
-| `50` | `sys_listen` | `(int fd, int backlog)` | Sets socket into listening state |
-| `60` | `sys_exit` | `(int status)` | Terminates calling process |
-| `61` | `sys_wait4` | `(pid_t pid, int *status, int options, void *rusage)` | Waits for child process |
-| `62` | `sys_kill` | `(pid_t pid, int sig)` | Sends signal to process |
-| `79` | `sys_getcwd` | `(char *buf, size_t size)` | Retrieves current working directory |
-| `80` | `sys_chdir` | `(const char *path)` | Changes current working directory |
-| `83` | `sys_mkdir` | `(const char *path, mode_t mode)` | Creates directory |
-| `87` | `sys_unlink`| `(const char *path)` | Removes file link |
-| `202` | `sys_futex` | `(uint32_t *uaddr, int op, uint32_t val, ...)` | Fast user-space synchronization primitive |
+### Memory, Process, Time & Sync
+| Number | Name | Description |
+| :--- | :--- | :--- |
+| `9` / `11` | `sys_mmap` / `sys_munmap` | Map (anonymous or `/dev/fb0` WC) / unmap pages |
+| `13` / `14` / `127` | `sys_rt_sigaction` / `sys_rt_sigprocmask` / `sys_rt_sigpending` | Signal handlers, masks, pending set |
+| `24` | `sys_sched_yield` | Voluntary yield (`int 0x40` vector) |
+| `29` / `30` / `31` / `67` | `sys_shm_create` / `attach` / `destroy` / `detach` | Shared memory regions (also aliased at `310..313`) |
+| `35` | `sys_nanosleep` | High-resolution blocking sleep |
+| `39` / `110` | `sys_getpid` / `sys_getppid` | Current and parent process IDs |
+| `60` / `61` / `62` | `sys_exit` / `sys_wait4` / `sys_kill` | Process exit, child wait/reap, signal delivery |
+| `169` | `sys_reboot` | ACPI poweroff or system reboot (syncs VFS first) |
+| `201` / `320` | `sys_time` / `sys_ticks` | Wall-clock time and monotonic system ticks |
+| `202` | `sys_futex` | Fast userspace mutex (`FUTEX_WAIT`, `FUTEX_WAKE`) |
+
+### Sockets, Networking & Tsukasa Helpers
+| Number | Name | Description |
+| :--- | :--- | :--- |
+| `41`..`45`, `49`, `50` | `sys_socket`, `connect`, `accept`, `sendto`, `recvfrom`, `bind`, `listen` | Unix domain socket (`TSK_AF_UNIX`) endpoints |
+| `300`..`303` | `sys_list`, `fsize`, `ftell`, `exists` | Direct filesystem query helpers |
+| `317` / `318` | `sys_spawn` / `sys_spawn_ex` | ELF64 process spawn with FD/TTY inheritance & argv string |
+| `330` | `sys_netcall` | lwIP TCP/UDP/DNS/ICMP/DHCP userspace bridge |
+
+*Note:* Slots `57` (`SYS_fork`) and `59` (`SYS_execve`) are reserved in `tsukasa-libc/include/sys/syscall.h` for the upcoming COW `fork`/`execve` implementation.
 
 ---
 
-## 2. Multiplexed Domain Dispatcher
+## 2. Domain Dispatchers & Errno
 
-The kernel retains multiplexed gateways (`SYS_FS`, `SYS_SYSTEM`, `SYS_SHM_*`) used by internal subsystem drivers:
-
-### Top-Level Domains
-* `0`: `SYS_YIELD`
-* `1`: `SYS_EXIT`
-* `2`: `SYS_SHM_CREATE`
-* `3`: `SYS_SHM_ATTACH`
-* `4`: `SYS_SHM_DETACH`
-* `5`: `SYS_SHM_DESTROY`
-* `6`: `SYS_GUI` (Legacy in-kernel GUI operations)
-* `7`: `SYS_FS` (Multiplexed VFS operations)
-* `8`: `SYS_SYSTEM` (Process control, networking, time, themes)
-
----
-
-## Error Handling
-
-System call handlers return integers using negative error codes corresponding to standard POSIX errno values (`include/errno.h`):
-* `-EPERM` (`-1`): Operation not permitted
-* `-ENOENT` (`-2`): No such file or directory
-* `-ESRCH` (`-3`): No such process
-* `-EINTR` (`-4`): Interrupted system call
-* `-EIO` (`-5`): Input/output error
-* `-EBADF` (`-9`): Bad file descriptor
-* `-EAGAIN` (`-11`): Resource temporarily unavailable
-* `-ENOMEM` (`-12`): Out of memory
-* `-EFAULT` (`-14`): Bad memory address pointer
-* `-EINVAL` (`-22`): Invalid argument
-* `-ENOSYS` (`-38`): Function not implemented
-
+`syscall/syscall.c` retains compatibility multiplexers (`SYS_YIELD`, `SYS_EXIT`, `SYS_SHM_*`, `SYS_FS`, `SYS_SYSTEM`). Legacy kernel-side `SYS_GUI` rendering has been retired in favor of **Project Vanilla**. Errors return negative constants from `include/errno.h` (`-EPERM`, `-ENOENT`, `-ESRCH`, `-EINTR`, `-EIO`, `-EBADF`, `-EAGAIN`, `-ENOMEM`, `-EFAULT`, `-ELOOP`, `-EINVAL`, `-ENOSYS`).

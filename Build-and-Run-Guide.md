@@ -1,125 +1,103 @@
 # Build and Run Guide
 
-This guide provides instructions for installing prerequisites, building Tsukasa from source, creating bootable ISO images, and running the operating system inside the QEMU emulator or via the desktop host emulator.
+This guide explains how to install dependencies, build `tsukasa.iso`, run Tsukasa in QEMU (including AHCI/VirtIO/NVMe and UEFI), iterate quickly with the Project Vanilla host emulator, and run the automated test suites.
 
 ---
 
 ## 1. Prerequisites and Toolchain Setup
 
-Tsukasa builds in freestanding C and assembly using standard LLVM and GNU tools.
+### Supported Hosts
+* **Linux:** Fedora 38+, Ubuntu 22.04+, Debian 12+, Arch Linux
+* **Windows:** Windows 10/11 via WSL2 (Ubuntu/Debian) for building and QEMU, or native Windows QEMU via `run_qemu.ps1`
 
-### Supported Build Environments
-* Linux: Ubuntu 22.04+, Debian 12+, Fedora 38+, Arch Linux
-* Windows: Windows 10 or 11 via WSL2 (Windows Subsystem for Linux) or native MSYS2 UCRT64
-
-### Required Packages (Debian / Ubuntu / WSL)
+### Fedora
 ```bash
-sudo apt-get update
-sudo apt-get install -y \
-    build-essential \
-    clang \
-    lld \
-    llvm \
-    nasm \
-    xorriso \
-    dosfstools \
-    mtools \
-    git \
-    qemu-system-x86 \
-    libsdl2-dev
+chmod +x setup_fedora.sh
+./setup_fedora.sh
 ```
+Installs `clang`, `lld`, `llvm`, `nasm`, `lz4`, `xorriso`, `mtools`, `dosfstools`, `e2fsprogs`, `qemu-system-x86`, `qemu-img`, `SDL2-devel`, `gcc`, `make`, `git`, `binutils`, `gdb`, `patch`, and `python3`.
 
-### Automated WSL Setup Helper
-Tsukasa includes an automated environment setup script:
+### Debian / Ubuntu / WSL2
 ```bash
 chmod +x setup_wsl.sh
 ./setup_wsl.sh
 ```
 
+*(For optional UEFI testing via `--firmware uefi` or `test-installer-e2e.py`, also install `edk2-ovmf` on Fedora or `ovmf` on Debian/Ubuntu.)*
+
 ---
 
 ## 2. Building Tsukasa
 
-Always run `make clean` before switching target architectures to avoid mixing 32-bit and 64-bit object files.
-
-### 64-Bit Target (`ARCH=x86_64` : Primary)
+### Primary `x86_64` Limine ISO
 ```bash
-# 1. Clean previous build artifacts
-make clean
-
-# 2. Build the standard library, user utilities, desktop server, and initrd
-make initrd
-
-# 3. Compile kernel and generate Limine bootable ISO
-make ARCH=x86_64 iso
+make -j$(nproc) iso-x86_64
 ```
-Output Artifact: `tsukasa.iso` (containing `tsukasa_x64.elf`, `limine.conf`, and `initrd.img`).
+This single command compiles `tsukasa-libc`, all userland suites (`tsukasa-coreutils`, `tsukasa-disktools`, `tsukasa-ports`, `vanilla`, guest tests), builds host `build/tools/lz4pack`, packs `build/initrd.tar.lz4`, fetches/caches Limine `v8.x-binary` into `.limine/` on first run, compiles `tsukasa_x64.elf`, and packages hybrid BIOS+UEFI `tsukasa.iso`.
 
----
-
-### Building Subsystems Independently
-During iterative development, you can rebuild specific userland components without recompiling the entire kernel:
-
+### Alternative Toolchains & Sanitizers
 ```bash
-# Rebuild the standard C library
-make -C tsukasa-libc all
+# Build with GCC instead of LLVM/Clang (default is TOOLCHAIN=llvm)
+make -j$(nproc) TOOLCHAIN=gcc iso-x86_64
 
-# Rebuild the coreutils suite and tsh shell
-make -C tsukasa-coreutils all
+# Kernel with UndefinedBehaviorSanitizer (UBSan)
+make -j$(nproc) UBSAN=1 iso-x86_64
 
-# Rebuild Project Vanilla display server and applications
-make -C vanilla all
+# Kernel with COM2 remote GDB stub
+make -j$(nproc) GDBSTUB=1 iso-x86_64
 
-# Rebuild disk partitioning and filesystem tools
-make -C tsukasa-disktools all
+# Kernel ELF only (faster iteration when userland has not changed)
+make -j$(nproc)
+```
 
-# Rebuild ported software (Doom, Lua, TCC)
-make -C tsukasa-ports all
+*Note:* The top-level `Makefile` tracks header dependencies (`-MMD -MP`) and compiler-flag stamps (`build/.kernel_flags`, `build/.sdk_flags`), rebuilding affected objects automatically if you switch `TOOLCHAIN`, `UBSAN=1`, or `GDBSTUB=1`.
+
+### Building Userland Subsystems Independently
+```bash
+make libc         # tsukasa-libc (crt0.o, libc.a, libm.a)
+make vanilla      # Project Vanilla display server, services, libs, apps
+make coreutils    # 27 coreutils + tsh shell
+make disktools    # fdisk, mkfs.fat32, mkfs.ext2, mkfs.ext4, installer
+make ports        # doomgeneric, Lua 5.4.7, TinyCC
 ```
 
 ---
 
 ## 3. Running in QEMU
 
-### Running via Make
+### Standard Run via Make / Helper Scripts
 ```bash
-make run
-```
-This builds the ISO if out of date and launches QEMU with serial diagnostics and networking enabled.
-
-### Manual Command Line
-```bash
-qemu-system-x86_64 \
-    -cdrom tsukasa.iso \
-    -hda disk.img \
-    -boot d \
-    -m 256 \
-    -smp 2 \
-    -vga std \
-    -serial stdio \
-    -netdev user,id=u1 \
-    -device e1000,netdev=u1
+make run          # Builds tsukasa.iso if needed, creates 64M disk.img, boots QEMU
+./run_qemu.sh     # Linux / macOS / WSL2
+.\run_qemu.ps1    # Windows PowerShell
 ```
 
-### Script Execution
-* On Linux or WSL: `./run_qemu.sh`
-* On Windows PowerShell: `.\run_qemu.ps1`
+### Modern Storage Controllers (Q35 + AHCI / VirtIO-blk / NVMe)
+For testing disk installation (`tsukasa-disktools` requires at least `96 MiB`):
+```bash
+qemu-img create -f raw disk.img 256M
 
-### Recommended QEMU Flags Explained
-* `-cdrom tsukasa.iso`: Attaches the bootable Tsukasa ISO image.
-* `-hda disk.img`: Attaches an emulated ATA IDE hard disk (used to test `/disk` mounting, partitioning with `fdisk`, and formatting with `mkfs.fat32` or `mkfs.ext2`).
-* `-m 256`: Allocates 256 MiB of physical RAM.
-* `-smp 2`: Configures 2 virtual CPU cores to verify multi-processor discovery.
-* `-vga std`: Enables standard Bochs/VESA compatible linear framebuffer graphics.
-* `-serial stdio`: Redirects COM1 serial port (`0x3F8`) to your terminal for real-time kernel diagnostic logs.
-* `-netdev user,id=u1 -device e1000,netdev=u1`: Attaches an Intel 82540EM Gigabit NIC with user-mode NAT networking.
+# Q35 + AHCI SATA (/dev/sda)
+qemu-system-x86_64 -machine q35 -cdrom tsukasa.iso -boot d \
+    -drive if=none,id=d0,file=disk.img,format=raw \
+    -device ahci,id=ahci -device ide-hd,drive=d0,bus=ahci.0 \
+    -m 256 -smp 2 -vga std -serial stdio \
+    -netdev user,id=u1 -device e1000,netdev=u1
+```
+See `BOOT_QEMU.md` in the repo root for VirtIO-blk, NVMe, and direct disk boot (BIOS SeaBIOS + UEFI OVMF) invocations.
+
+### Wayland / Hyprland & Small-Screen Laptop Tip
+Tsukasa boots at `1280x800x32` with a relative PS/2 mouse. On Wayland compositors like Hyprland with fractional scaling or tiled windows, QEMU's GTK backend can clip the window or interfere with relative mouse grab. Use SDL instead:
+```bash
+SDL_VIDEODRIVER=wayland qemu-system-x86_64 ... -display sdl
+```
+Use `Ctrl+Alt+G` to capture/release the cursor and `Ctrl+Alt+F` to toggle fullscreen.
 
 ---
 
-## 4. Project Vanilla Desktop Host Emulator
+## 4. Project Vanilla Host Emulator
 
-Project Vanilla provides a host-side emulator that compiles natively with SDL2. This allows rapid UI iteration and debugging of the window manager, compositor, fonts, and applications directly on Linux or Windows without booting QEMU.
-
+Iterate rapidly on Vanilla UI widgets, layouts, compositor logic, and apps without booting QEMU:
 ```bash
 cd vanilla
 make host-run
@@ -127,32 +105,46 @@ make host-run
 
 ---
 
-## 5. Debugging and Diagnostics
+## 5. Automated Testing & Diagnostics
 
-### Real-Time Serial Diagnostics
-Tsukasa writes all initialization events, memory stats, process transitions, and errors to COM1. Monitor your terminal output for:
+```bash
+# Full host + guest unit/regression suite (169 assertions)
+make check
+
+# Headless QEMU boot smoke test + kernel selftests
+bash scripts/ci/boot-test.sh tsukasa.iso boot.log
+
+# Automated QMP compositor & GUI app screenshot suite
+make visual-test
+
+# Cross-controller storage matrix (pc/q35 x ahci/virtio/nvme)
+python3 scripts/test/test-storage-matrix.py --iso tsukasa.iso --machine both --mode probe --require-driver
+
+# Full BIOS + UEFI GPT/ext4 installer and reboot persistence E2E
+python3 scripts/test/test-installer-e2e.py --iso tsukasa.iso --storage ahci
+```
+
+### Expected Serial Milestones
+A healthy live ISO boot logs lines similar to:
 ```text
 [boot:x64] Tsukasa x86_64 kernel starting
 [boot:x64] hhdm=0xffff800000000000
-[boot:x64] PMM free pages: 61440 / 65536
-[heap] TLSF pool ready
+[boot:x64] PMM free pages: ...
 [boot:x64] GDT/IDT ready
-[boot:x64] framebuffer 1024x768 bpp=32
-[vfs] mount / as fat12 (initrd) ok
-[boot:x64] userspace app registry ready
-[boot:x64] interrupts enabled, preemptive scheduler active
+[boot:x64] SMP online CPUs=2
+[boot:x64] framebuffer 1280x800 bpp=32 ...
+[vfs] initrd.tar.lz4: ok (...)
+[boot:x64] handoff to /bin/init (PID 1)...
+[init] PID 1 active (Tsukasa OS System Init)
+[vanilla] Listening for client connections.
 ```
 
 ### Remote GDB Kernel Debugging
-To inspect kernel structures or step through assembly instructions with GDB:
 ```bash
-# 1. Launch QEMU frozen at startup waiting for GDB on port 1234
-qemu-system-x86_64 -cdrom tsukasa.iso -s -S -serial stdio
-
-# 2. In another terminal, connect GDB
+qemu-system-x86_64 -cdrom tsukasa.iso -s -S -no-reboot -serial stdio
+# In another terminal:
 gdb tsukasa_x64.elf
 (gdb) target remote localhost:1234
 (gdb) break kernel_main_x64
 (gdb) continue
 ```
-

@@ -5,6 +5,7 @@
   * [The Project](The-Project)
   * [Architecture Overview](Architecture-Overview)
   * [Build & Run Guide](Build-and-Run-Guide)
+  * [Development Roadmap](Roadmap)
 
 * **Kernel & Core Subsystems**
   * [Boot & Hardware Bringup](Boot-and-Hardware-Bringup)
@@ -17,8 +18,9 @@
   * [Graphics & Window Manager](Graphics-and-Window-Manager)
   * [Userland Runtime & SDK](Userland-Runtime-and-SDK)
 
-* **Networking & Connectivity**
+* **Networking & Quality**
   * [Networking Stack](Networking-Stack)
+  * [Automated Testing](Automated-Testing)
 
 ---
 * **Repository & Links**

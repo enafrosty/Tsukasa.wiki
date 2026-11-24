@@ -1,216 +1,58 @@
 # Processes & Scheduler
 
-Tsukasa provides a preemptive multitasking kernel with a POSIX-compatible process abstraction, multi-level priority scheduling, thread context switching, POSIX signal handling, and Shared Memory (SHM) IPC.
+Tsukasa implements a preemptive multitasking `x86_64` kernel with Ring-3 exception isolation, interruptible system calls, a 256-level priority scheduler, SMP AP work-queue draining, wait queues, futexes, signals, and Shared Memory (SHM).
 
 ---
 
-## 1. Process Control Block (`process_t`)
+## 1. Process Control Block (`proc/process.h`)
 
-Defined in `proc/process.h`, each process is represented by a Process Control Block:
+Key fields of `struct process` (`PROCESS_MAX_COUNT = 256`):
+* **Identity & Hierarchy:** `pid`, `ppid`, `pgid`, `sid`, `uid`, `gid`, `parent`, `children[PROCESS_MAX_CHILDREN]`.
+* **Execution Context:** `kernel_rsp`, `kernel_stack` (`32 KiB`), `user_stack` (`8 MiB`), `user_entry`, `vm_space_t` (per-process `PML4`), `cpu_id`.
+* **Scheduling:** `state`, `priority` (`0..255`, default `128`), `time_slice` (`4` ticks = `40 ms` at `100 Hz`), `sched_ticks`, `exit_code`, `wait_status`.
+* **Files & Streams:** `fds[PROCESS_MAX_OPEN_FILES]` (**256** open file descriptors per process), `tty_id`, `cwd[256]`, `cmdline[256]`, `umask`.
+* **Signals & IPC:** `signal_mask`, `signal_pending`, `sig_actions[64]`, `shm_attachment_count`.
 
-```c
-struct process {
-    uint32_t pid;                     // Process ID (1..255)
-    uint32_t ppid;                    // Parent Process ID
-    uint32_t pgid;                    // Process Group ID
-    uint32_t sid;                     // Session ID
-    uint32_t uid, gid;                // User and Group IDs
-    uint32_t cpu_id;                  // CPU core assignment
+---
 
-    process_state_t state;            // Lifecycle state
-    int exit_code;                    // Exit return code
-    int wait_status;                  // Status for waitpid
+## 2. Process Lifecycle & Ring-3 Isolation
 
-    uint64_t kernel_rsp;              // Saved kernel stack pointer
-    void *kernel_stack;               // Allocated kernel stack (32 KiB)
-    uintptr_t kernel_stack_phys;      // Physical address of kernel stack
-    void *user_stack;                 // Userspace stack (8 MiB default)
-    uint64_t user_entry;              // Userspace entrypoint
-
-    vm_space_t vm_space;              // Process virtual memory space (PML4)
-    uint32_t shm_attachment_count;    // Active Shared Memory attachments
-
-    int tty_id;                       // Attached virtual TTY
-    char cwd[PROCESS_CWD_MAX];        // Current working directory
-    char cmdline[PROCESS_CMDLINE_MAX];// Command line arguments
-    fd_entry_t fds[32];               // Per-process File Descriptor Table
-
-    uint32_t priority;                // Priority level (0..255, default 128)
-    uint32_t time_slice;              // Timeslice ticks remaining
-    uint64_t sched_ticks;             // Total CPU runtime ticks
-
-    uint64_t signal_mask;             // Blocked signals bitmask
-    uint64_t signal_pending;          // Pending unhandled signals
-    signal_action_s sig_actions[64];  // Registered signal handlers
-
-    process_t *parent;                // Pointer to parent process
-    process_t *children[32];          // Pointers to child processes
-    uint32_t child_count;             // Number of live children
-};
+```text
+  CREATED -> READY <---> RUNNING -> (exit / fatal signal) -> ZOMBIE -> (wait4 reap) -> DEAD
+               ^           |
+               |      BLOCKED / SLEEPING
+               +---- (wait queue / futex / nanosleep wake)
 ```
 
----
-
-## 2. Process Lifecycle States
-
-Processes transition through standard POSIX-compatible lifecycle states:
-
-```
-                  +---------------+
-                  |    CREATED    |
-                  +---------------+
-                          | (spawn / exec)
-                          v
-       +-----------> [  READY   ] <-----------+
-       |                  |                   |
-       | (timeslice)      | (scheduler pick)  | (event / wake)
-       |                  v                   |
-       |             [ RUNNING  ]             |
-       |              /    |    \             |
-       +-------------+     |     +------------+
-                           |
-             +-------------+-------------+
-             |                           |
-             v                           v
-       [  BLOCKED  ]               [  SLEEPING ]
-       (I/O, pipe, wait)           (sleep / delay)
-             |
-             v (exit / kill)
-       [  ZOMBIE   ]
-             |
-             v (waitpid harvested by parent)
-       [   DEAD    ] -> (Resources freed to PMM)
-```
-
-- **`PROCESS_CREATED`:** PCB initialized, stacks allocated, page table constructed.
-- **`PROCESS_READY`:** Enqueued in the run-queue ready for execution.
-- **`PROCESS_RUNNING`:** Currently executing instructions on the CPU.
-- **`PROCESS_BLOCKED`:** Waiting for file I/O, IPC message, pipe data, or child process.
-- **`PROCESS_SLEEPING`:** Paused until a timer threshold expires.
-- **`PROCESS_ZOMBIE`:** Execution ended; retaining exit status until harvested by parent via `waitpid`.
-- **`PROCESS_DEAD`:** Resources, page tables, and stacks reclaimed by kernel.
+* **Ring-3 Fault Isolation:** Hardware CPU exceptions triggered while `CS` is in Ring 3 (`(cs & 3) == 3`) such as `#PF`, `#GP`, `#UD`, or `#DE` isolate cleanly inside `arch/x86_64/cpu/idt.c`, terminating/signaling the offending user task with diagnostics rather than halting the kernel.
+* **Kernel Stack Protection (`IST1`):** `#DF` and `#NMI` switch automatically onto dedicated per-CPU `IST1` stacks so corrupted or exhausted kernel stacks never silently triple-fault.
+* **Spawn-Only Process Creation & Reaping:** User executables are currently spawned via `sys_spawn` / `sys_spawn_ex` (`elf64_spawn`). Exited child processes (including background startup helpers such as `net-bootstrap`) are reparented cleanly and reaped by `/bin/init` (PID 1) via `wait4`/`WNOHANG`.
 
 ---
 
-## 3. Preemptive Multi-Level Priority Scheduler
+## 3. Scheduler & Yield Mechanics (`proc/scheduler.c`, `proc/switch.s`)
 
-The scheduler (`proc/scheduler.c`, `proc/process.c`) implements priority-based preemptive round-robin scheduling:
-
-1. **256 Priority Levels:** Priority spans from `0` (lowest / idle) to `255` (highest / real-time), with normal applications at `128`.
-2. **Deterministic Run-Queues:** The scheduler maintains separate linked-list queues for each priority band. It always selects the highest priority non-empty queue.
-3. **Timeslices:** When a process is scheduled, it is assigned a timeslice (default $4\text{ ticks} = 40\text{ ms}$).
-4. **Preemption on Timer Tick (`IRQ 0`):**
-   - The PIT $100\text{ Hz}$ interrupt handler calls `process_schedule_tick(current_rsp)`.
-   - Decrements the running process's `time_slice`.
-   - When `time_slice == 0`, the scheduler saves the running context, moves the process to the tail of its priority queue, selects the next ready process, and performs a context switch.
+1. **256 Priority Run-Queues:** Always selects the highest-priority runnable task with round-robin rotation on timeslice expiration (`40 ms`).
+2. **Dedicated Yield Interrupt (`int 0x40`):** `process_yield()` triggers vector `0x40` rather than PIT timer vector `0x20`, preventing voluntary yields (for example, inside `nanosleep` or spin-free IPC waits) from artificially advancing system ticks or inflating CPU-usage metrics in `/proc/stat`.
+3. **Interruptible System Calls (`sti`):** Blocking syscall paths run with interrupts enabled after `swapgs` and per-CPU `%gs` scratch state preservation, ensuring PIT ticks, storage IRQs, and preemption continue while tasks wait inside the kernel.
+4. **Blocking Sleep (`sys_nanosleep`):** Puts callers into `PROCESS_SLEEPING` until deadline expiration instead of busy-waiting, keeping idle desktop CPU load near 1-2%.
 
 ---
 
-## 4. Context Switching Assembly (`switch.s`)
+## 4. SMP Execution Model (`sys/smp.c`)
 
-Context switching is performed at the assembly level in `proc/switch.s`:
-
-```nasm
-global process_switch_context
-process_switch_context:
-    ; RAX = pointer to old process struct
-    ; RDI = pointer to new process struct
-
-    ; 1. Save callee-saved registers of old task
-    push rbx
-    push rbp
-    push r12
-    push r13
-    push r14
-    push r15
-    pushfq
-
-    ; 2. Save current RSP to old_process->kernel_rsp
-    mov [rax + OFF_KERNEL_RSP], rsp
-
-    ; 3. Load new RSP from new_process->kernel_rsp
-    mov rsp, [rdi + OFF_KERNEL_RSP]
-
-    ; 4. Switch CR3 page table if address spaces differ
-    mov rdx, [rdi + OFF_CR3]
-    mov rcx, cr3
-    cmp rcx, rdx
-    je .same_cr3
-    mov cr3, rdx
-.same_cr3:
-
-    ; 5. Update TSS.RSP0 for Ring 3 privilege transitions
-    mov rax, [rdi + OFF_STACK_TOP]
-    mov [tss_rsp0], rax
-
-    ; 6. Restore callee-saved registers of new task
-    popfq
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop rbp
-    pop rbx
-    ret
-```
+* `smp_init()` brings every AP online with its own GDT, TSS (`IST1`), IDT, Local APIC, and hardware `IA32_PAT` state.
+* Currently, the primary preemptive scheduler runs on the BSP behind `g_sched_lock`, while APs execute `work_queue_drain_loop()` for deferred kernel work items (`sys/work_queue.c`).
+* **Synchronization Primitives:** `spin_lock_irqsave` / `spin_unlock_irqrestore` (`include/spinlock.h`), wait queues (`sys/wait_queue.c`) preventing lost-wakeup races, and futexes (`sys/futex.c` `FUTEX_WAIT` / `FUTEX_WAKE`).
 
 ---
 
-## 5. Kernel Synchronization and SMP Safety
+## 5. Signals & Shared Memory (SHM)
 
-Tsukasa provides primitives designed for multi-core Symmetric Multiprocessing (SMP) and interrupt-safe synchronization:
-
-### Architectural Spinlocks (`include/spinlock.h`)
-* `spin_lock_irqsave(&lock, flags)`: Saves processor flags (`RFLAGS`) via `pushfq` and disables interrupts (`cli`) before acquiring the test-and-set spinlock.
-* `spin_unlock_irqrestore(&lock, flags)`: Releases the spinlock and restores the exact previous `RFLAGS` via `popfq` with compiler memory barriers (`"memory"`, `"cc"`). This prevents nested critical sections from prematurely re-enabling interrupts or modifying processor state.
-
-### Wait Queues (`sys/wait_queue.h`, `sys/wait_queue.c`)
-Used by VFS pipes, sockets, and device drivers to coordinate sleep and wakeup cycles without lost-wakeup race conditions:
-* `wait_queue_prepare_to_wait(h, entry)`: Acquires the queue spinlock with IRQ save, links the calling process, transitions state to `PROCESS_BLOCKED`, and unlocks the queue.
-* `wait_queue_finish_wait(h, entry)`: Removes the entry from the queue and restores the process to `PROCESS_RUNNING` upon returning from scheduler yield.
-* `wait_queue_wake_all(h)`: Wakes all blocked threads waiting on a condition and marks them `PROCESS_READY`.
-
-### Fast User-Space Mutexes (Futex, `sys/futex.c`)
-Provides high-performance userland synchronization via the `sys_futex` system call:
-* `FUTEX_WAIT`: Blocks the calling process on a 32-bit user memory address if the current value matches the expected integer.
-* `FUTEX_WAKE`: Wakes a specified number of waiter processes queued on the target physical address.
+* **Signals (`proc/signal.c`):** 64-bit masks (`signal_mask`, `signal_pending`), default actions, ignore, and handlers managed via `sys_rt_sigaction`, `sys_rt_sigprocmask`, `sys_rt_sigpending`, and `sys_kill`.
+* **Shared Memory (`ipc/shm.c`):** Allocates multi-page physical regions (`sys_shm_create`) and maps them into client and compositor address spaces (`sys_shm_attach`, `sys_shm_detach`, `sys_shm_destroy`) for zero-copy Project Vanilla window buffers.
 
 ---
 
-## 6. Signal Subsystem
-
-Tsukasa implements POSIX signals (`proc/signal.c`):
-* 64-bit Signal Mask (`signal_mask`): Blocks specific signals from delivery.
-* Pending Bitfield (`signal_pending`): Stores queued signals.
-* Signal Actions:
-  * `SIGNAL_ACTION_DEFAULT` (`0`): Terminate process (`SIGINT`, `SIGKILL`, `SIGSEGV`).
-  * `SIGNAL_ACTION_IGNORE` (`1`): Discard signal without action.
-  * `SIGNAL_ACTION_HANDLER` (`2`): Transfers execution to registered user signal handler.
-* Core Signals Supported:
-  * `SIGINT` (2): Terminal interrupt (Ctrl+C).
-  * `SIGKILL` (9): Immediate termination.
-  * `SIGTERM` (15): Polite termination request.
-  * `SIGUSR1` (10): Custom user-defined application signal.
-* Syscall Controls: `sys_kill`, `sys_sigaction`, `sys_sigprocmask`.
-
----
-
-## 7. Shared Memory (SHM) IPC
-
-The SHM subsystem (`ipc/shm.c`) allows inter-process communication:
-* `shm_create(size)`: Allocates contiguous physical pages and registers a global SHM identifier.
-* `shm_attach(shm_id, addr)`: Maps the shared physical frames into the calling process's page table at the requested virtual address.
-* `shm_detach(shm_id)`: Unmaps the pages from the process page table.
-* `shm_destroy(shm_id)`: Releases the underlying physical frames when all active attachments are detached.
-
----
-
-## 8. Process Creation and Lifecycle Management
-
-* `process_spawn_kernel(name, entry)`: Creates an independent kernel thread running within the unified kernel address space.
-* `process_spawn_user(path, argv, envp)`: Spawns an isolated userspace executable from an ELF64 binary with dedicated standard file descriptors (`stdin`, `stdout`, `stderr`) and working directory.
-* `process_waitpid(caller_pid, target_pid, options, status_out)`:
-  * Blocks the caller until the specified child process changes state.
-  * Supports `WNOHANG` for non-blocking status polling.
-  * Reaps zombie child processes, freeing their kernel stack, thread descriptors, and returning memory to the allocator.
-
+## Planned Upgrades
+See the [Development Roadmap](Roadmap) for upcoming scheduler and process milestones: COW `fork()`, standard `execve()` with `PT_INTERP` + ELF `auxv`, full `rt_sigreturn` + `SIGCHLD`, PTYs + `termios` + job control, kernel threads/`clone()`, HPET/TSC/LAPIC timers, `XSAVE`, and per-CPU SMP runqueues.

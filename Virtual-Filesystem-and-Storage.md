@@ -1,126 +1,83 @@
 # Virtual Filesystem and Storage
 
-Tsukasa provides a unified **Virtual File System (VFS)** that abstracts diverse storage media, in-memory filesystems, hardware devices, and kernel introspection pseudo-filesystems behind a standard POSIX-compatible API.
+Tsukasa implements a thread-safe **Virtual File System (VFS)** (`fs/vfs.c`, `fs/vfs.h`) connecting IRQ/DMA PCI block controllers, a unified bounded LRU page cache, journaled `ext4`, page-cached `FAT32`, multi-instance `tmpfs` (populated from `initrd.tar.lz4` on live boot), and synthetic kernel filesystems.
 
 ---
 
-## 1. VFS Architecture and Mount Table
-
-The VFS router (`fs/vfs.c`, `fs/vfs.h`) normalizes file paths, resolves mount points, and manages file descriptors.
+## 1. VFS Architecture and Mount Layout
 
 ```text
-                                  +-------------------+
-                                  |     VFS Router    |
-                                  +-------------------+
-                                            |
-         +-----------------+----------------+-----------------+-----------------+
-         |                 |                |                 |                 |
-         v                 v                v                 v                 v
-   +-----------+     +-----------+    +-----------+     +-----------+     +-----------+
-   |   FAT12   |     |   MemFS   |    |   FAT32   |     |   DevFS   |     |  Proc/Sys |
-   | (initrd)  |     |  (/tmp)   |    |  (/disk)  |     |  (/dev)   |     | Introspect|
-   +-----------+     +-----------+    +-----------+     +-----------+     +-----------+
-         |                 |                |                 |                 |
-     Root `/`       Volatile RAM       ATA IDE HDD       Device Nodes       Kernel Stats
+                               +------------------------+
+                               |   Locked VFS + DCache  |
+                               +------------------------+
+                                           |
+     +----------------+--------------------+--------------------+----------------+
+     |                |                    |                    |                |
+     v                v                    v                    v                v
++---------+    +-------------+      +-------------+      +------------+   +-----------+
+|  tmpfs  |    | ext4 / FAT32|      |    DevFS    |      | Proc / Sys |   |  BootFS   |
+| (live / |    |  (LRU Page  |      |   (/dev)    |      |  (/proc,   |   | (Limine   |
+| /tmp,   |    |   Cache)    |      | fb0, input, |      |   /sys)    |   |  modules) |
+| /var/run|    +-------------+      | sd/vd/nvme  |      +------------+   +-----------+
++---------+           |             +-------------+
+                      v
+        +-------------------------------------------+
+        | Block Layer + GPT CRC32 / MBR (blockdev)  |
+        |   AHCI SATA | VirtIO-blk | NVMe | ATA     |
+        +-------------------------------------------+
 ```
 
-### Mount Points
-| Path | Filesystem | Backing Medium | Access Mode | Description |
-| :--- | :--- | :--- | :--- | :--- |
-| `/` | **FAT12** / BootFS | Ramdisk (`initrd.img`) | Read-Only | System binaries, icons, fonts, wallpapers, config |
-| `/tmp` | **MemFS** | Dynamic TLSF Heap | Read/Write | Volatile temporary files, Unix sockets (`vanilla.sock`), shell pipes |
-| `/disk` | **FAT32** | ATA IDE Hard Disk | Read/Write | Persistent primary storage partition (when detected) |
-| `/proc` | **Procfs** | Dynamic Synthetic | Read-Only | Real-time process and kernel statistics |
-| `/sys` | **Sysfs** | Dynamic Synthetic | Read-Only | Hardware bus, CPU, and device driver introspection |
-| `/dev` | **DevFS** | Device Nodes | Read/Write | Character and block devices (`/dev/fb0`, `/dev/input/event0`, `/dev/null`, etc.) |
+### Runtime Mount Points
+| Path | Filesystem | Backing Medium | Notes |
+| :--- | :--- | :--- | :--- |
+| `/` | **`tmpfs`** (live) or **`ext4`** (installed) | `initrd.tar.lz4` or `root=/dev/*` / `root=PARTUUID=*` | Full UNIX hierarchy (`/bin`, `/sbin`, `/usr`, `/etc`, `/home`, `/root`, `/var`, `/tmp`, `/dev`, `/proc`, `/sys`, `/boot`, `/mnt`) |
+| `/tmp` | **`tmpfs`** | Kernel memory | Volatile runtime files and `/tmp/vanilla.sock` |
+| `/var/run` | **`tmpfs`** | Kernel memory | Runtime service sockets/state |
+| `/boot` | **`FAT32`** (ESP) or **`BootFS`** | GPT EFI System Partition (installed) or Limine boot modules (live) | Kernel ELF, `limine.conf`, EFI/BIOS stages |
+| `/mnt/<part>` | **`FAT32`** | Detected FAT32 GPT/MBR partitions | Auto-mounted read/write per partition |
+| `/disk` | **`FAT32`** | Primary raw FAT32 volume (if present) | Legacy compatibility mount |
+| `/dev` | **`DevFS`** | Kernel drivers | Character and block device nodes |
+| `/proc` | **`ProcFS`** | Synthetic | Process tables, `/proc/stat`, memory stats |
+| `/sys` | **`SysFS`** | Synthetic | Hardware buses and driver introspection |
 
 ---
 
-## 2. Per-Process File Descriptors
+## 2. VFS Features & Concurrency
 
-Each process in Tsukasa contains an open file descriptor table (`fds`):
-* Standard Streams: FD `0` (`stdin`), FD `1` (`stdout`), FD `2` (`stderr`).
-* Inheritance: Child processes inherit parent file descriptors during `spawn` or `exec`.
-* Redirection: `vfs_dup()` and `vfs_dup2()` enable pipeline and file redirections in the `tsh` shell.
-
-### Open Flags (`vfs_open_flags`)
-```c
-#define VFS_O_RDONLY   0x0001 // Open for reading only
-#define VFS_O_WRONLY   0x0002 // Open for writing only
-#define VFS_O_RDWR     0x0003 // Open for reading and writing
-#define VFS_O_APPEND   0x0004 // Set file offset to EOF before each write
-#define VFS_O_CREAT    0x0008 // Create file if it does not exist
-#define VFS_O_TRUNC    0x0010 // Truncate existing file length to 0
-#define VFS_O_NONBLOCK 0x0020 // Non-blocking I/O mode
-```
+* **Locking & Reference Counting:** Mount tables (`g_mounts_lock`) and VFS operations guard concurrent accesses across processes and background daemons.
+* **256 Open File Descriptors:** Raised to `PROCESS_MAX_OPEN_FILES = 256` per process, inheriting across `sys_spawn` / `sys_spawn_ex` and supporting `dup`, `dup2`, `fcntl`, `poll`, and `getdents64`.
+* **Dentry Cache (`dcache`):** Accelerates repeated path lookups and cleanly invalidates on unlink/rmdir/rename/unmount.
+* **Symbolic Links:** Full symlink resolution (`symlink`, `readlink`, `lstat`, `O_NOFOLLOW`) with loop depth limits returning `-ELOOP`.
+* **Per-Inode `flock`:** Shared (`LOCK_SH`) and exclusive (`LOCK_EX`) advisory file locks with `LOCK_NB` support (syscall `73`).
+* **POSIX Metadata & Sync:** `stat`, `fstat`, `lstat`, `chmod`, `fchmod`, `chown`, `fchown`, `truncate`, `ftruncate`, `umask`, `access`, `mount`, `umount2`, `fsync`, and `sync`. `vfs_shutdown()` flushes dirty page-cache buffers on `poweroff`/`reboot`.
+* **Decoupled Unix Sockets:** `ipc/unix_socket.c` manages its own socket buffers independently of VFS pipes (`g_pipes`).
 
 ---
 
-## 3. Core VFS Operations
+## 3. Block Drivers & GPT/MBR Partitioning (`drv/blockdev.c`, `drv/diskmgr.c`)
 
-```c
-// Standard File I/O
-int    vfs_open(const char *path);
-int    vfs_open_flags(const char *path, int flags);
-int    vfs_create(const char *path);
-size_t vfs_read(int fd, void *buf, size_t count);
-size_t vfs_write(int fd, const void *buf, size_t count);
-size_t vfs_seek(int fd, size_t offset, int whence); // SEEK_SET, SEEK_CUR, SEEK_END
-size_t vfs_tell(int fd);
-size_t vfs_size(int fd);
-void   vfs_close(int fd);
-
-// File Descriptor & Pipeline Management
-int    vfs_dup(int oldfd);
-int    vfs_dup2(int oldfd, int newfd);
-int    vfs_pipe(int pipefd[2]);
-int    vfs_fcntl(int fd, int cmd, int arg);
-int    vfs_ioctl(int fd, unsigned long request, void *arg);
-int    vfs_poll(vfs_pollfd_t *fds, size_t nfds, int timeout_ms);
-
-// Memory Mapping
-void  *vfs_mmap(void *addr, size_t length, int prot, int flags, int fd, size_t offset);
-int    vfs_munmap(void *addr, size_t length);
-
-// Metadata & Navigation
-int    vfs_stat(const char *path, vfs_stat_t *out);
-int    vfs_fstat(int fd, vfs_stat_t *out);
-int    vfs_getcwd(char *buf, size_t size);
-int    vfs_chdir(const char *path);
-int    vfs_list(const char *dir, char names[][VFS_NAME_MAX], int max);
-```
+At boot, `vfs_init()` probes PCI DMA storage drivers first and keeps ATA PIO solely as a fallback:
+* **AHCI SATA (`drv/ahci.c`):** `/dev/sda`, `/dev/sda1`, ... (IRQ + DMA FIS/PRDT).
+* **VirtIO-blk (`drv/virtio_blk.c`):** `/dev/vda`, `/dev/vda1`, ... (IRQ + split VirtQueue DMA).
+* **NVMe (`drv/nvme.c`):** `/dev/nvme0n1`, `/dev/nvme0n1p1`, ... (Admin/IO Queue DMA with MSI/MSI-X or IOAPIC IRQ).
+* **Legacy ATA PIO (`drv/ata.c`):** `/dev/hda`, `/dev/hda1`, ... (probed if no PCI storage devices exist).
+* **GPT & MBR Parsing:** Validates both primary and backup GPT headers and partition arrays via IEEE CRC32, falling back to MBR when GPT is absent, and exposes `BLKGETSIZE64`, `BLKSSZGET`, and `BLKRRPART` ioctls so `fdisk` / `installer` partition changes take effect without rebooting.
 
 ---
 
-## 4. Filesystem Drivers and Endpoints
+## 4. Filesystem Drivers
 
-### 1. FAT12 Ramdisk Driver (`fs/fat12.c`)
-Parses standard DOS FAT12 boot sectors, BPB (BIOS Parameter Block), File Allocation Tables, and 32-byte root directory entries. Mounts the memory-loaded `initrd.img` containing core applications, wallpapers, and fonts.
-
-### 2. FAT32 ATA Disk Driver (`fs/fat32.c`, `drv/ata.c`)
-Communicates with IDE controllers via ATA PIO Mode and LBA28 sector operations. Parses MBR partitions and mounts detected FAT32 partitions at `/disk`.
-
-### 3. MemFS In-Memory Filesystem (`fs/memfs.c`)
-A dynamic RAM-backed filesystem mounted at `/tmp`. Files grow dynamically using blocks allocated from the TLSF heap. Serves as the rendezvous directory for the Vanilla display server socket (`/tmp/vanilla.sock`) and pipe buffers.
-
-### 4. DevFS (`fs/devfs.c`, `/dev`)
-Provides access to hardware devices and kernel facilities:
-* `/dev/fb0`: Linear framebuffer device supporting `mmap`, `FBIOGET_VSCREENINFO`, and `FBIOGET_FSCREENINFO`.
-* `/dev/input/event0`: Linux-compatible input event stream delivering keyboard and mouse events.
-* `/dev/ata0`, `/dev/ata0p1`: Raw block devices for ATA drives and partitions.
-* `/dev/null`: Discards all writes; returns EOF on reads.
-* `/dev/zero`: Provides infinite stream of zero bytes.
-* `/dev/urandom`: Hardware pseudo-random number generator stream.
-
-### 5. TAR Archive Extractor (`fs/tar.c`)
-Kernel archive extractor capable of parsing ustar headers to extract initial system environments and packages.
+* **`tmpfs` (`fs/tmpfs.c`):** Multi-instance RAM filesystem supporting directories, files, permissions, timestamps, and symlinks; hosts `/` (live ISO unpacked from `initrd.tar.lz4` via kernel `lib/lz4.c` + USTAR `fs/tar.c`), `/tmp`, and `/var/run`.
+* **`ext4` (`fs/ext4fs.c` + `fs/third_party/lwext4/`):** Journaled read/write `ext4` driver wired into `mm/pagecache.c`, supporting nested directories, symlinks, permissions/ownership, truncation, clean sync/unmount, and persistent `root=/dev/sda2` / `root=PARTUUID=...` root mounting.
+* **`FAT32` (`fs/fat32.c`):** Routed through the LRU page cache with Long File Name (LFN) support, nested subdirectories, `unlink`/`mkdir`/`rmdir`/`rename`, and file truncation.
+* **`DevFS` (`fs/devfs.c`):** Exposes `/dev/fb0`, `/dev/input/events` (`/dev/events`), `/dev/keyboard`, `/dev/mouse`, `/dev/null`, `/dev/zero`, `/dev/urandom`, `/dev/tty`, `/dev/tty0..N`, and detected disk/partition block nodes.
 
 ---
 
-## 5. Storage and Disk Tooling (`tsukasa-disktools`)
+## 5. Storage Tools (`tsukasa-disktools`)
 
-* `fdisk`: Partition table editor capable of creating and modifying MBR and GPT partition tables on raw block devices (`/dev/ata0`).
-* `mkfs.fat32`: Userland utility to format disk partitions with FAT32.
-* `mkfs.ext2`: Userland utility to format disk partitions with ext2.
-* `installer`: System installation utility that writes Limine boot stages and deploys Tsukasa to target hard disks.
-
+* **`fdisk`:** Interactive/scriptable MBR and GPT partition table editor with `BLKRRPART` reload.
+* **`mkfs.ext4`:** Formats GPT/MBR partitions with `ext4` journals and clean `e2fsck -fn` geometry.
+* **`mkfs.ext2`:** Formats ext2 filesystems cleanly.
+* **`mkfs.fat32`:** Formats FAT32 partitions (including UEFI EFI System Partitions).
+* **`installer`:** Unified BIOS + UEFI GPT/`ext4` OS installer. Creates a 1 MiB BIOS Boot Partition + 64 MiB FAT32 ESP (`/boot`) + `ext4` rootfs (`/`), populates the OS tree, installs `BOOTX64.EFI`, `limine-bios.sys`, and Limine BIOS MBR/post-MBR stages (`bootblob.bin`), and configures `limine.conf` with `root=PARTUUID=<uuid>`.

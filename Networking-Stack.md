@@ -1,36 +1,34 @@
 # Networking Stack
 
-Tsukasa incorporates a network stack combining native PCI hardware drivers, a unified Network Interface Card (NIC) abstraction layer, and a port of the **lwIP (Lightweight IP)** protocol suite.
+Tsukasa combines native PCI network drivers, a unified NIC abstraction layer, and a port of **lwIP 2.x** to provide IPv4 DHCP, DNS, ICMP, TCP, and UDP connectivity.
 
 ---
 
-## 1. Network Stack Architecture
+## 1. Network Architecture
 
-```
+```text
 +-------------------------------------------------------------------------+
 |                  Userspace Applications & Network Tools                 |
-|            [Network GUI]  [ping]  [net]  [telnet]  [TCP Sockets]        |
+|             [ping]   [net]   [fetch]   [telnet]   [net calls]           |
 +-------------------------------------------------------------------------+
                                     |
-                                    v (SYS_SYSTEM Network Sub-Commands)
+                                    v (sys_netcall syscall 330 / SYS_SYSTEM)
 +-------------------------------------------------------------------------+
-|                        lwIP Protocol Stack Core                         |
-|   DHCP Client  |  DNS Resolver  |  ICMP (Ping)  |  TCP  |  UDP  |  IP   |
+|                        lwIP 2.x Protocol Core                           |
+|    DHCP Client  |  DNS Resolver  |  ICMP (Ping)  |  TCP  |  UDP  | IPv4 |
 +-------------------------------------------------------------------------+
                                     |
-                                    v (netif Driver Bridge: nic_netif.c)
+                                    v (nic_netif.c bridge)
 +-------------------------------------------------------------------------+
 |                       Unified NIC Abstraction Layer                     |
-|            [TX / RX Ring Buffers] [Packet Filtering] [Stats]            |
+|             [TX / RX Ring Buffers] [MAC / Link State] [Stats]           |
 +-------------------------------------------------------------------------+
-                                    |
-                  +-----------------+-----------------+
                   |                                   |
                   v                                   v
 +-----------------------------------+ +-----------------------------------+
 |     Intel 8254x Gigabit (E1000)   | |         VirtIO Net Driver         |
-|   - MMIO Descriptor Rings (TX/RX) | |   - Split VirtQueue Descriptors   |
-|   - EEPROM MAC & Link State       | |   - Paravirtualized DMA Transfer  |
+|   - PCI 0x8086:0x100E / 0x100F    | |   - PCI 0x1AF4:0x1000             |
+|   - MMIO TX/RX Rings & EEPROM MAC | |   - Split VirtQueue DMA           |
 +-----------------------------------+ +-----------------------------------+
 ```
 
@@ -38,74 +36,29 @@ Tsukasa incorporates a network stack combining native PCI hardware drivers, a un
 
 ## 2. Unified NIC Abstraction (`net/nic/nic.h`)
 
-The kernel abstracts network hardware behind the `nic_device_t` structure:
+`nic_device_t` exposes hardware-agnostic callbacks:
+* `tx(data, len)`, `rx_poll(buf, max_len)`, `get_mac(mac_out)`, `link_up()`, `irq_ack()`.
+* Tracks `tx_packets`, `tx_bytes`, `rx_packets`, `rx_bytes`, `rx_dropped`, and `irq_count`.
 
-```c
-typedef struct nic_device_ops {
-    int  (*tx)(const void *data, size_t len);       // Transmit packet buffer
-    int  (*rx_poll)(void *buffer, size_t max_len);  // Poll received packet
-    int  (*get_mac)(uint8_t mac_out[6]);            // Read hardware MAC address
-    int  (*link_up)(void);                          // Check link carrier status
-    void (*irq_ack)(void);                          // Acknowledge hardware interrupt
-} nic_device_ops_t;
-
-typedef struct nic_device {
-    const char *driver_name;
-    const char *model_name;
-    uint8_t irq_line;
-    uint16_t mtu;                                  // Maximum Transmission Unit (1500)
-    nic_device_ops_t ops;
-    void *priv;
-} nic_device_t;
-```
-
-### Packet Statistics (`nic_stats_t`)
-The NIC manager tracks real-time traffic metrics:
-- Transmitted packets / bytes (`tx_packets`, `tx_bytes`)
-- Received packets / bytes (`rx_packets`, `rx_bytes`)
-- Dropped frames (`rx_dropped`)
-- Hardware interrupt triggers (`irq_count`)
+### Hardware Drivers
+* **Intel E1000 (`net/nic/e1000.c`):** Supports 82540EM (`0x100E`) and 82545EM (`0x100F`) via BAR0 MMIO descriptor rings (`RDBAL`/`TDBAL`) and EEPROM/RAL0 MAC readout.
+* **VirtIO-Net (`net/nic/virtio_net.c`):** Supports QEMU/KVM paravirtualized VirtIO network interfaces (`0x1AF4:0x1000`) using split VirtQueues (RX queue 0, TX queue 1).
 
 ---
 
-## 3. Hardware Device Drivers
+## 3. Protocol Stack, Startup & Syscall Surface
 
-### 1. Intel 82540EM / 82545EM Gigabit Ethernet (`e1000.c`)
-- **PCI Probe:** Matches Vendor ID `0x8086`, Device IDs `0x100E` (82540EM) and `0x100F` (82545EM).
-- **MMIO Configuration:** Maps BAR0 memory registers to configure Receive Control (`RCTL`), Transmit Control (`TCTL`), and Interrupt Mask Set (`IMS`).
-- **Circular Descriptor Rings:**
-  - **Receive Ring (RDBAL/RDBAH):** Circular buffer of 16-byte descriptors pointing to physical DMA buffers.
-  - **Transmit Ring (TDBAL/TDBAH):** Manages packet transmission with hardware End-of-Packet (`EOP`) and Report Status (`RS`) flags.
-- **EEPROM Access:** Reads the factory hardware MAC address directly from the EEPROM / Receive Address Low (`RAL0`) and High (`RAH0`) registers.
-
-### 2. VirtIO Network Driver (`virtio_net.c`)
-- **PCI Probe:** Matches Vendor ID `0x1AF4`, Device ID `0x1000`.
-- **VirtQueue Architecture:** Implements paravirtualized split VirtQueues (Receive Queue 0, Transmit Queue 1).
-- **Zero-Copy Performance:** Provides low-latency packet passing under QEMU and KVM hypervisors.
+* **Background Network Bootstrap:** `kernel_main_x64()` spawns a lightweight `net-bootstrap` task parented to PID 1 (`/bin/init`) that brings up lwIP and acquires a DHCP lease in QEMU user-mode networking (`-netdev user,id=u1 -device e1000,netdev=u1`), exiting cleanly and getting reaped by PID 1.
+* **Current Syscall Split:**
+  * `sys_socket` / `sys_bind` / `sys_connect` (syscalls `41..50`) currently serve **Unix domain sockets (`AF_UNIX`)** used by Project Vanilla and IPC services.
+  * IPv4 lwIP operations (DHCP, DNS lookup, ping, TCP connect/send/recv/close, UDP send, stats) are exposed to userspace via `sys_netcall` (syscall `330`) and `SYS_SYSTEM` sub-commands (`SYSTEM_CMD_NET_*`).
+* **Userland Utilities:** `ping <host>`, `net [info|dhcp]`, `fetch <url>` (HTTP GET), and `telnet <host> <port>`.
 
 ---
 
-## 4. lwIP Protocol Integration (`net/lwip_arch/`)
+## 4. Planned Networking & Security Roadmap
 
-Tsukasa incorporates the **lwIP 2.x** stack to provide standards-compliant networking:
-
-### Core Network Services
-* **DHCP Client:** Automatically broadcasts DHCP Discover, receives Offer/Ack, and configures:
-  * Dynamic IPv4 address
-  * Subnet mask (e.g. `255.255.255.0`)
-  * Default Gateway router IP
-  * DNS Name Server IP
-* **DNS Resolver:** Translates hostnames into IPv4 addresses via UDP port 53.
-* **ICMP Echo (Ping):** Calculates round-trip time (RTT) in milliseconds for network diagnostics.
-* **TCP / UDP Socket Layer:** Provides connection-oriented streams and datagram communication exposed through standard POSIX `sys_socket`, `sys_connect`, `sys_bind`, `sys_sendto`, and `sys_recvfrom` syscalls.
-
----
-
-## 5. Network Management and Utilities
-
-Tsukasa includes userland networking tools in `tsukasa-coreutils`:
-* **`ping <host>`:** Tests remote host connectivity with ICMP echo requests and latency measurement.
-* **`net [info|dhcp]`:** Prints interface configuration or triggers dynamic DHCP address lease acquisition.
-* **`fetch <url>`:** Basic HTTP client utility for downloading web content.
-* **`telnet <host> <port>`:** Opens an interactive bidirectional TCP stream session with remote servers.
-
+See the [Development Roadmap](Roadmap) for upcoming networking milestones:
+* Full VFS BSD socket layer supporting `AF_INET`, `AF_INET6`, `AF_UNIX` (with `SCM_RIGHTS` FD passing & `SO_PEERCRED`), `AF_PACKET`, `/dev/net/tun`, and loopback, retiring `sys_netcall`.
+* IRQ-driven NIC RX/TX paths across E1000, VirtIO-net, and Realtek NICs.
+* BearSSL/mbedTLS integration with a root CA store enabling HTTPS `curl`, `dhclient`, `dig`, `ping`/`ping6`, `ifconfig`, `route`, `sntp`, `httpd`, and SSH.

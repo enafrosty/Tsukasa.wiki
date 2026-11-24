@@ -1,115 +1,70 @@
 # Memory Management
 
-Tsukasa implements a multi-tier memory architecture:
-1. **Physical Memory Manager (PMM):** Frame-level bitmap allocator.
-2. **Virtual Memory Manager (VMM):** 4-level x86_64 page table manager with Higher-Half Direct Map (HHDM).
-3. **Kernel Dynamic Heap:** Two-Level Segregated Fit (**TLSF**) allocator providing constant-time allocation.
-4. **Kernel Object Caching:** Fixed-size **SLAB allocator** for kernel descriptors and network buffers.
+Tsukasa implements a multi-tier `x86_64` memory architecture:
+1. **Physical Memory Manager (PMM):** 4 KiB frame bitmap allocator.
+2. **Virtual Memory Manager (VMM):** 4-level `x86_64` page table manager with Higher-Half Direct Map (HHDM), PAT Write-Combining (`MMU_FLAG_WC`), and syscall user-pointer validation.
+3. **Kernel Dynamic Heap:** Constant-time Two-Level Segregated Fit (**TLSF**) allocator.
+4. **Kernel Object Caching:** Fixed-size **SLAB** caches.
+5. **Unified Bounded LRU Page Cache:** Shared 4 KiB page cache (`mm/pagecache.c`) backing block filesystems (`ext4` and `FAT32`).
 
 ---
 
 ## 1. Physical Memory Manager (PMM)
 
-The PMM (`mm/pmm.c`, `mm/pmm.h`) tracks all 4 KiB physical memory frames.
-
-```text
-Physical Address Space (4 KiB Frame Alignment)
-[ 0x00000000 .. 0x00100000 ] -> Reserved (BIOS, IVT, BDA, VGA Text Buffer)
-[ 0x00100000 .. Kernel End ] -> Reserved (Kernel .text, .rodata, .data, .bss)
-[ Modules Start .. End      ] -> Reserved (initrd.img ramdisk payload)
-[ Usable RAM Frame Ranges   ] -> Tracked as FREE (Bit = 1) in PMM Bitmap
-```
-
-### Bitmap Frame Allocator
-* State Representation: 1 bit per 4 KiB frame (`1 = free`, `0 = allocated / reserved`).
-* Initialization (`pmm_init`):
-  * Parses either the Limine `tsukasa_boot_info` memory map or the Multiboot memory map.
-  * Marks regions with type `TSUKASA_BOOT_MEM_USABLE` as free.
-  * Explicitly protects low memory (< 1 MiB), kernel code/data segments, and loaded boot modules.
-* Allocation API:
-  * `uintptr_t pmm_alloc(void)`: Allocates a single 4 KiB physical page.
-  * `uintptr_t pmm_alloc_pages(size_t count)`: Allocates contiguous physical frames using a first-fit linear scan.
-  * `void pmm_free(uintptr_t phys)`: Releases a single physical page.
-  * `void pmm_free_pages(uintptr_t phys, size_t count)`: Releases contiguous physical pages.
-* Introspection: `pmm_total_page_count()`, `pmm_used_page_count()`, `pmm_free_page_count()`.
+The PMM (`mm/pmm.c`, `mm/pmm.h`) manages physical 4 KiB frames using a bitmap derived from the Limine memory map (`tsukasa_boot_info`):
+* Reserves low memory (`< 1 MiB`), loaded kernel sections, and boot modules (`initrd.tar.lz4`, Limine blobs).
+* Marks usable regions free (`pmm_alloc`, `pmm_alloc_pages`, `pmm_free`, `pmm_free_pages`).
+* Exposes metrics (`pmm_total_page_count`, `pmm_used_page_count`, `pmm_free_page_count`) to `/proc` and `sysfetch`/`free`.
 
 ---
 
-## 2. Virtual Memory Manager (VMM x86_64)
+## 2. Virtual Memory Manager (`mm/vmm_x64.c`)
 
-The 64-bit VMM (`mm/vmm_x64.c`, `mm/vmm_x64.h`) manages x86_64 4-level page tables:
+Manages 4-level canonical `x86_64` paging (`PML4 -> PDPT -> PD -> PT`) and Limine's HHDM (`g_hhdm_offset`):
 
-```text
-Virtual Address (48-bit Canonical):
-  47           39 38           30 29           21 20           12 11            0
- +---------------+---------------+---------------+---------------+---------------+
- |  PML4 Index   |   PDPT Index  |   PD Index    |   PT Index    |  Page Offset  |
- |   (9 bits)    |   (9 bits)    |   (9 bits)    |   (9 bits)    |   (12 bits)   |
- +---------------+---------------+---------------+---------------+---------------+
-        |               |               |               |               |
-        v               v               v               v               v
-     [PML4] --------> [PDPT] ---------> [PD] ---------> [PT] ------> Physical Frame
-```
+### Page Mapping Flags (`include/paging.h`)
+| Flag | Value | Meaning |
+| :--- | :--- | :--- |
+| `PAGING_MAP_READ` | `1ULL << 0` | Present / readable page |
+| `PAGING_MAP_WRITE` | `1ULL << 1` | Read/Write allowed (`R/W`) |
+| `PAGING_MAP_EXEC` | `1ULL << 2` | Executable (clears `NX` bit 63 when supported) |
+| `PAGING_MAP_USER` | `1ULL << 3` | Ring-3 accessible (`U/S`) |
+| `PAGING_MAP_GLOBAL` | `1ULL << 4` | Global across `CR3` reloads (`G`) |
+| `PAGING_MAP_DEVICE` | `1ULL << 5` | Uncacheable MMIO (`PCD` + `PWT`) |
+| `PAGING_MAP_WC` / `MMU_FLAG_WC` | `1ULL << 6` | Write-Combining via `IA32_PAT` entry |
 
-### Higher-Half Direct Map (HHDM)
-Limine maps physical memory into the kernel address space starting at `g_hhdm_offset`. The VMM provides translation macros:
-```c
-uintptr_t vmm_phys_to_virt(uint64_t phys_addr) {
-    return (uintptr_t)(phys_addr + g_hhdm_offset);
-}
+### PAT Write-Combining (`MMU_FLAG_WC`)
+* `vmm_x64_init_pat_cpu()` programs `MSR_IA32_PAT` consistently across the BSP and every AP (`sys/smp.c` tracks per-CPU `pat_msr`) when `CPUID` reports PAT support, falling back cleanly to uncacheable (UC) on CPUs without PAT.
+* Both kernel framebuffer mappings (`vmm_map_wc_region()` in `kernel_main.c`) and userspace `/dev/fb0` mappings (`fb_mmap()` in `drv/fb.c`) use `PAGING_MAP_WC` for high-throughput pixel blits without stalling on UC bus writes.
 
-uint64_t vmm_virt_to_phys(uintptr_t virt_addr) {
-    return (uint64_t)virt_addr - g_hhdm_offset;
-}
-```
+### Syscall User-Pointer Validation
+`vmm_validate_user_ptr()` enforces strict Ring-3 pointer safety before any syscall reads or writes user buffers:
+* Rejects higher-half kernel addresses and non-canonical ranges.
+* Handles `len == 0` pointers safely without bypassing address-range validation.
+* Verifies every page in `[ptr, ptr + len)` is mapped with `USER` (and `WRITE` when writing), returning `-EFAULT` otherwise.
 
-### Page Protection Flags
-Page table entries support fine-grained architectural bits:
-* `PAGING_MAP_READ` (`0x01`): Page is present.
-* `PAGING_MAP_WRITE` (`0x02`): Read/Write allowed (`R/W` bit).
-* `PAGING_MAP_USER` (`0x04`): Ring 3 userspace accessible (`U/S` bit).
-* `PAGING_MAP_EXEC` (`0x08`): Executable (clears the No-Execute `NX` bit 63).
-* `PAGING_MAP_GLOBAL` (`0x10`): Global page across CR3 swaps (`G` bit).
-* `PAGING_MAP_DEVICE` (`0x20`): Uncacheable device MMIO (Cache Disable `CD` + Write-Through `WT`).
-
-### Memory Mapping Functions
-* `vmm_map_pages(pml4, virt, phys, count, flags)`: Walks or dynamically allocates intermediate tables (PDPT, PD, PT) and creates page mappings.
-* `vmm_unmap_pages(pml4, virt, count)`: Clears PTEs and invalidates TLB entries.
-* `vmm_protect_pages(pml4, virt, count, flags)`: Modifies protection flags on existing page mappings.
-* `vmm_map_io_region(phys_base, size, &virt_base)`: Safely maps device MMIO (e.g. Framebuffer, LAPIC, NIC registers) with uncacheable attributes.
-* `tlb_flush_range(pml4, virt, count)`: Selectively flushes CPU TLB using `invlpg` for ranges <= 32 pages, or reloads `CR3` for larger batches.
+### Per-Process Address Spaces (`mm/vm_space.c`)
+* `vmm_create_address_space()` copies the upper 256 PML4 entries (`256..511`) from the kernel master PML4 so interrupts and syscalls remain mapped, while isolating lower-half user entries (`0..255`).
+* Mixed `4 KiB` / `2 MiB` (`PDE_PS`) ranges are pre-checked atomically in `unmap_pages_nolock()` and `vmm_protect_pages()` before mutating PTEs.
 
 ---
 
-## 3. Two-Level Segregated Fit (TLSF) Kernel Heap
+## 3. TLSF Heap & SLAB Allocator
 
-Tsukasa uses the TLSF allocator (`mm/heap.c`, `mm/tlsf.c`) for dynamic kernel memory management:
-
-### Predictable Time Complexity and Segmentation
-* Bounded Execution: Memory allocation and release execute in constant time regardless of fragmentation.
-* Segregated Free Lists: Memory blocks are indexed by major power-of-two size classes (First Level, `fl`) and subdivided linear intervals (Second Level, `sl`).
-* Index Boundary Clamping: The mapping calculations strictly guard against out-of-bounds array access on boundary allocations (`fl` clamped to 26, `sl` clamped to 15) and arithmetic wraparound.
-* Safety Headers: Allocations are guarded with header structures verifying block integrity and tracking requested byte sizes.
-
-### Dynamic Heap Expansion
-* `heap_init()` allocates an initial 1 MiB memory pool from PMM.
-* When available heap is exhausted, the allocator requests additional contiguous physical frames from PMM (in chunks of 128 KiB or more) and merges them into the active TLSF control structure via `tlsf_add_pool()`.
+* **TLSF (`mm/heap.c`, `mm/tlsf.c`):** Provides deterministic `O(1)` kernel allocations over a dynamically expandable pool (`tlsf_add_pool()`), with clamped `fl`/`sl` indices and arithmetic overflow guards.
+* **SLAB (`mm/slab.c`):** Caches fixed-size kernel objects directly from PMM pages.
 
 ---
 
-## 4. Kernel Object Caching (SLAB Allocator)
+## 4. Unified Bounded LRU Page Cache (`mm/pagecache.c`)
 
-To prevent fragmentation from frequent allocations of identical small structures, Tsukasa implements a SLAB allocator (`mm/slab.c`, `mm/slab.h`):
-* Dedicated caches for frequently allocated objects: process control blocks, file descriptors, socket buffers, and wait queue entries.
-* Slabs allocate directly from PMM pages and maintain free object freelists without TLSF overhead.
+Added to unify block-storage caching across `ext4` and `FAT32`:
+* **Object & Page Keyed:** Indexes cached `4 KiB` blocks by `(obj_id, page_index)` through `pagecache_ops_t` (`readpage`, `writepage`) callbacks.
+* **Active / Inactive LRU Lists & Bounded Limits:** Tracks `total_pages`, `active_pages`, `inactive_pages`, `dirty_pages`, `max_pages`, and `low_free_watermark` (`pagecache_set_limits()`, `pagecache_stats()`).
+* **Pinned & Busy Page Protection:** Active users hold `pin_count`; dirty eviction writes back safely before reclaiming physical frames.
+* **Synchronization:** `pagecache_sync_obj()` and `pagecache_sync_all()` flush dirty pages on `fsync()`, `sync()`, `umount2()`, and kernel shutdown/reboot (`vfs_shutdown()`).
 
 ---
 
-## 5. Process Virtual Address Spaces (`vm_space_t`)
-
-Each process owns an isolated Virtual Memory Space:
-* `vmm_create_address_space(uint64_t *pml4_out)`: Allocates a new physical page for the PML4 table.
-* Kernel Sharing: Copies the upper 256 PML4 entries (`256..511`) from the master kernel PML4, ensuring kernel code, HHDM, heap, and devices remain accessible during interrupts and system calls.
-* User Isolation: The lower 256 PML4 entries (`0..255`) map process-private code, data, heap, and user stacks.
-* `vmm_destroy_address_space(pml4)`: Reclaims user-level page tables (PT, PD, PDPT) and returns physical frames to the PMM when a process terminates.
-
+## Planned Upgrades
+See the [Development Roadmap](Roadmap) for upcoming memory work: a zoned buddy PMM with `struct page` refcounts, per-process RB-tree VMAs, synchronous SMP TLB shootdowns, demand-paged file-backed `mmap`, copy-on-write `fork()`, and SMEP/SMAP/UMIP/ASLR hardening.
